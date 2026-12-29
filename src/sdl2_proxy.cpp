@@ -2315,14 +2315,59 @@ static void ReadScreenFileName(int screenId, char* out, int cap) {
     }
 }
 
+static void ResetGenericReaderState() {
+    g_curLabel[0] = 0; g_curLabelKey[0] = 0;
+    g_curValue[0] = 0; g_curDesc[0] = 0;
+    g_curHasValue = false; g_curHasDesc = false;
+    g_lastLabelKind = 0; g_lastLabelTick = 0;
+    g_dirty = false; g_dirtyTick = 0;
+    g_burstStart = 0; g_burstCount = 0;
+    g_batchMode = false; g_suppressUntil = 0; g_lastBatchEventTick = 0;
+    g_candValid = false; g_candLabel[0] = 0; g_candValue[0] = 0; g_candKey[0] = 0;
+    g_pendingTitleKey[0] = 0; g_pendingTitleTick = 0;
+}
+
+// Overlay movies share the screen table but do not replace the current screen.
+static bool ScreenIsOverlay(int id) {
+    // 36 = 99_SystemMessage, 37 = 99_Notification, 39 = 99_bg_Flare, 40 = 99_common, 41 = test
+    return id == 36 || id == 37 || id == 39 || id == 40 || id == 41;
+}
+static bool ScreenIsMainMenu(int id) { return id >= 2 && id <= 8; }
+
+// Called from HookScreenLoad (with g_speechCs held) before the screen loads:
+// drop any pending speech from the previous screen so it cannot leak into the
+// new one, and clear per-screen modes.
+static void OnScreenChanged(int screenId, DWORD now) {
+    if (ScreenIsOverlay(screenId)) return;
+    ResetGenericReaderState();
+    // Dialogs belong to the screen that opened them.
+    g_dialogActive = false; g_dialogCollect = false; g_dialogOpenPending = false;
+    g_dialogOptCount = 0; g_dialogNavCount = 0;
+    g_dialogFocusKey[0] = 0; g_dialogFocusLabel[0] = 0;
+    g_dialogQuestion[0] = 0; g_dialogBody[0] = 0;
+    // Options submodes belong to their screen.
+    g_uiMode = UI_NONE;
+    g_bcAssigning = false; g_bcAssignIdx = -1;
+    if (ScreenIsMainMenu(screenId)) {
+        g_bcOverlayValid = false;
+        g_pendingBcPlayer = 1;
+    }
+    // Allow the same text to be announced again on the new screen.
+    g_lastSpokenTick = 0;
+    Log("SCREEN state reset (id=%d)", screenId);
+}
+
 static void HookScreenLoad(void* self, int screenId, void* param) {
-    if (g_screenLoadOrig) g_screenLoadOrig(self, screenId, param);
     char fname[64];
     ReadScreenFileName(screenId, fname, sizeof(fname));
     g_curScreenId = screenId;
     lstrcpynA(g_curScreenFile, fname[0] ? fname : "?", 64);
     g_lastScreenTick = GetTickCount();
     Log("SCREEN id=%d file=\"%s\"", screenId, g_curScreenFile);
+    EnterCriticalSection(&g_speechCs);
+    OnScreenChanged(screenId, g_lastScreenTick);
+    LeaveCriticalSection(&g_speechCs);
+    if (g_screenLoadOrig) g_screenLoadOrig(self, screenId, param);
 }
 
 // ---- Vtable instance scanning + swapping -------------------------------------
