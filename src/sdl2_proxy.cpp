@@ -4,6 +4,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <objbase.h>
+#include <sapi.h>
+#include <bcrypt.h>
 #include <stdarg.h>
 #include <stdint.h>
 
@@ -14,6 +17,7 @@ static HANDLE g_logHandle = INVALID_HANDLE_VALUE;
 static CRITICAL_SECTION g_logCs;
 static volatile LONG g_stop = 0;
 static volatile LONG g_muted = 0;
+static volatile LONG g_logDisabled = 0;
 static uintptr_t g_base = 0;
 
 // ---- helpers (Win32 only, no CRT stdio) -----------------------------------
@@ -80,6 +84,7 @@ static void AppendFmt(char*& p, char* end, const char* fmt, va_list ap) {
 }
 
 static void Log(const char* fmt, ...) {
+    if (g_logDisabled) return;
     if (g_logHandle == INVALID_HANDLE_VALUE) return;
     char buf[2048];
     char* p = buf;
@@ -178,13 +183,137 @@ static bool SafeReadWStr(const wchar_t* p, wchar_t* out, int outMax) {
     return i > 0;
 }
 
-// ---- Tolk (x64) -----------------------------------------------------------
+// ---- Config (kofxiv_a11y.ini) ----------------------------------------------
+struct Config {
+    int enabled;
+    int logEnabled;
+    int forceHooks;
+    char backend[16];      // auto | tolk | sapi
+    int sapiRate;          // -10..10
+    int sapiVolume;        // 0..100
+    int braille;
+    int dedupeMs;
+    int debounceMs;
+    int batchQuietMs;
+    int burstWindowMs;
+    int batchSuppressMs;
+    int dialogMs;
+    int statusVk;
+    int repeatVk;
+    int muteVk;
+};
+static Config g_cfg = { 1, 1, 0, "auto", 2, 100, 1, 700, 140, 80, 150, 300, 130, VK_F1, VK_F6, VK_F12 };
+
+static int ClampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static int ParseHotkey(const wchar_t* s) {
+    if (!s) return -1;
+    while (*s == L' ' || *s == L'\t') s++;
+    if (!*s) return -1;
+    if (lstrcmpiW(s, L"none") == 0 || lstrcmpiW(s, L"off") == 0 || lstrcmpW(s, L"0") == 0) return 0;
+    if ((s[0] == L'F' || s[0] == L'f') && s[1] >= L'1' && s[1] <= L'9') {
+        int n = 0; const wchar_t* q = s + 1;
+        while (*q >= L'0' && *q <= L'9') { n = n * 10 + (*q - L'0'); q++; }
+        while (*q == L' ' || *q == L'\t') q++;
+        if (*q == 0 && n >= 1 && n <= 24) return VK_F1 + (n - 1);
+    }
+    if (s[1] == 0) {
+        SHORT v = VkKeyScanW(s[0]);
+        if (v != -1) return (int)(v & 0xFF);
+    }
+    return -1;
+}
+
+static const char kDefaultIni[] =
+    "; KOF XIV Accessibility Mod configuration\r\n"
+    "; Changes require restarting the game.\r\n"
+    "\r\n"
+    "[General]\r\n"
+    "; Disable the mod completely without removing the DLL (1/0)\r\n"
+    "Enabled=1\r\n"
+    "; Write kofxiv_a11y.log next to the game executable\r\n"
+    "Log=1\r\n"
+    "\r\n"
+    "[Speech]\r\n"
+    "; auto = Tolk screen reader, SAPI5 fallback | tolk | sapi\r\n"
+    "Backend=auto\r\n"
+    "; SAPI5 fallback settings (rate -10..10, volume 0..100)\r\n"
+    "SapiRate=2\r\n"
+    "SapiVolume=100\r\n"
+    "; Send text to braille displays through Tolk\r\n"
+    "EnableBraille=1\r\n"
+    "; Ignore identical consecutive messages within this many ms\r\n"
+    "DedupeMs=700\r\n"
+    "\r\n"
+    "[Reader]\r\n"
+    "; Quiet time before speaking a change (ms)\r\n"
+    "DebounceMs=140\r\n"
+    "; Quiet gap that ends a screen-load translation batch (ms)\r\n"
+    "BatchQuietMs=80\r\n"
+    "; Window that gathers consecutive labels into a batch (ms)\r\n"
+    "BurstWindowMs=150\r\n"
+    "; Extra wait before speaking a load batch (ms)\r\n"
+    "BatchSuppressMs=300\r\n"
+    "; Dialog collection window (ms)\r\n"
+    "DialogMs=130\r\n"
+    "\r\n"
+    "[Hotkeys]\r\n"
+    "; F1..F24 / single character, or \"none\" to disable\r\n"
+    "Status=F1\r\n"
+    "Repeat=F6\r\n"
+    "Mute=F12\r\n"
+    "; Ctrl silences current speech (fixed)\r\n"
+    "\r\n"
+    "[Debug]\r\n"
+    "; Install hooks even if kofxiv.exe is not the verified version (0/1)\r\n"
+    "ForceHooks=0\r\n";
+
+static void LoadConfig() {
+    wchar_t path[MAX_PATH];
+    JoinPath(path, MAX_PATH, g_dir, L"\\kofxiv_a11y.ini");
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(h, kDefaultIni, (DWORD)(sizeof(kDefaultIni) - 1), &w, nullptr);
+            CloseHandle(h);
+        }
+    }
+    g_cfg.enabled = GetPrivateProfileIntW(L"General", L"Enabled", 1, path) != 0;
+    g_cfg.logEnabled = GetPrivateProfileIntW(L"General", L"Log", 1, path) != 0;
+    g_cfg.forceHooks = GetPrivateProfileIntW(L"Debug", L"ForceHooks", 0, path) != 0;
+    wchar_t tmp[64];
+    GetPrivateProfileStringW(L"Speech", L"Backend", L"auto", tmp, 64, path);
+    WideToUtf8(tmp, g_cfg.backend, sizeof(g_cfg.backend));
+    for (char* p = g_cfg.backend; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
+    g_cfg.sapiRate = ClampInt((int)GetPrivateProfileIntW(L"Speech", L"SapiRate", 2, path), -10, 10);
+    g_cfg.sapiVolume = ClampInt((int)GetPrivateProfileIntW(L"Speech", L"SapiVolume", 100, path), 0, 100);
+    g_cfg.braille = GetPrivateProfileIntW(L"Speech", L"EnableBraille", 1, path) != 0;
+    g_cfg.dedupeMs = ClampInt((int)GetPrivateProfileIntW(L"Speech", L"DedupeMs", 700, path), 0, 5000);
+    g_cfg.debounceMs = ClampInt((int)GetPrivateProfileIntW(L"Reader", L"DebounceMs", 140, path), 20, 2000);
+    g_cfg.batchQuietMs = ClampInt((int)GetPrivateProfileIntW(L"Reader", L"BatchQuietMs", 80, path), 10, 1000);
+    g_cfg.burstWindowMs = ClampInt((int)GetPrivateProfileIntW(L"Reader", L"BurstWindowMs", 150, path), 20, 2000);
+    g_cfg.batchSuppressMs = ClampInt((int)GetPrivateProfileIntW(L"Reader", L"BatchSuppressMs", 300, path), 0, 3000);
+    g_cfg.dialogMs = ClampInt((int)GetPrivateProfileIntW(L"Reader", L"DialogMs", 130, path), 20, 2000);
+    int v;
+    GetPrivateProfileStringW(L"Hotkeys", L"Status", L"F1", tmp, 64, path);
+    v = ParseHotkey(tmp); if (v != -1) g_cfg.statusVk = v;
+    GetPrivateProfileStringW(L"Hotkeys", L"Repeat", L"F6", tmp, 64, path);
+    v = ParseHotkey(tmp); if (v != -1) g_cfg.repeatVk = v;
+    GetPrivateProfileStringW(L"Hotkeys", L"Mute", L"F12", tmp, 64, path);
+    v = ParseHotkey(tmp); if (v != -1) g_cfg.muteVk = v;
+    g_logDisabled = g_cfg.logEnabled ? 0 : 1;
+}
+
+// ---- Speech (Tolk x64 + SAPI5 fallback) ------------------------------------
 typedef void (__cdecl *TolkVoidFn)(void);
 typedef bool (__cdecl *TolkBoolFn)(void);
 typedef void (__cdecl *TolkTrySAPIFn)(bool);
 typedef const wchar_t* (__cdecl *TolkDetectFn)(void);
 typedef bool (__cdecl *TolkOutputFn)(const wchar_t*, bool);
 typedef bool (__cdecl *TolkSilenceFn)(void);
+typedef bool (__cdecl *TolkSpeakFn)(const wchar_t*, bool);
+typedef bool (__cdecl *TolkBrailleFn)(const wchar_t*);
 
 static HMODULE g_tolk = nullptr;
 static TolkVoidFn g_tolkLoad = nullptr;
@@ -193,12 +322,27 @@ static TolkBoolFn g_tolkIsLoaded = nullptr;
 static TolkTrySAPIFn g_tolkTrySAPI = nullptr;
 static TolkDetectFn g_tolkDetect = nullptr;
 static TolkOutputFn g_tolkOutput = nullptr;
+static TolkSpeakFn g_tolkSpeak = nullptr;
+static TolkBrailleFn g_tolkBraille = nullptr;
 static TolkSilenceFn g_tolkSilence = nullptr;
+static bool g_useTolk = false;
+static bool g_useSapi = false;
+static ISpVoice* g_sapiVoice = nullptr;
+static const GUID kClsidSpVoice = { 0x96749377, 0x3391, 0x11D2, { 0x9E, 0xE3, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96 } };
+static const GUID kIidISpVoice  = { 0x6C44DF74, 0x72B9, 0x4992, { 0xA1, 0xEC, 0xEF, 0x99, 0x6E, 0x04, 0x22, 0xD4 } };
 static wchar_t g_reader[64] = L"desconocido";
+static char g_backendUsed[32] = "ninguno";
 static char g_gameLang[16] = { 0 };
 static wchar_t g_lastSpoken[1024] = { 0 };
 static DWORD   g_lastSpokenTick = 0;
 static CRITICAL_SECTION g_speechCs;
+
+// All speech output is queued and dispatched from the mod worker thread
+// (SAPI5 SpVoice is apartment-threaded; game callbacks call Speak() from the game thread).
+struct SpeechOut { wchar_t text[1024]; bool interrupt; };
+static const int SPEECH_QCAP = 32;
+static SpeechOut g_outQ[SPEECH_QCAP];
+static int g_outHead = 0, g_outTail = 0, g_outCount = 0;
 
 // ---- Menu reader state (Phase 3) -------------------------------------------
 static wchar_t g_curLabel[512] = { 0 };
@@ -653,29 +797,128 @@ static void CleanText(const wchar_t* src, wchar_t* dst, int cap) {
     }
 }
 
+static void SpeechInit() {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool preferSapi = (lstrcmpA(g_cfg.backend, "sapi") == 0);
+    bool allowTolk = !preferSapi;
+    bool allowSapi = (lstrcmpA(g_cfg.backend, "tolk") != 0);
+    if (allowTolk) {
+        wchar_t tolkPath[MAX_PATH];
+        JoinPath(tolkPath, MAX_PATH, g_dir, L"\\Tolk.dll");
+        g_tolk = LoadLibraryW(tolkPath);
+        if (!g_tolk) {
+            DWORD e = GetLastError();
+            Log("LoadLibrary(Tolk.dll) failed err=%lu", e);
+        } else {
+            g_tolkLoad     = (TolkVoidFn)GetProcAddress(g_tolk, "Tolk_Load");
+            g_tolkUnload   = (TolkVoidFn)GetProcAddress(g_tolk, "Tolk_Unload");
+            g_tolkIsLoaded = (TolkBoolFn)GetProcAddress(g_tolk, "Tolk_IsLoaded");
+            g_tolkTrySAPI  = (TolkTrySAPIFn)GetProcAddress(g_tolk, "Tolk_TrySAPI");
+            g_tolkDetect   = (TolkDetectFn)GetProcAddress(g_tolk, "Tolk_DetectScreenReader");
+            g_tolkOutput   = (TolkOutputFn)GetProcAddress(g_tolk, "Tolk_Output");
+            g_tolkSpeak    = (TolkSpeakFn)GetProcAddress(g_tolk, "Tolk_Speak");
+            g_tolkBraille  = (TolkBrailleFn)GetProcAddress(g_tolk, "Tolk_Braille");
+            g_tolkSilence  = (TolkSilenceFn)GetProcAddress(g_tolk, "Tolk_Silence");
+            if (!g_tolkLoad || (!g_tolkOutput && !g_tolkSpeak)) {
+                Log("Tolk.dll: missing exports; unloading");
+                FreeLibrary(g_tolk);
+                g_tolk = nullptr;
+            } else {
+                // Backend=tolk: let Tolk itself fall back to SAPI as last resort.
+                if (!allowSapi && g_tolkTrySAPI) g_tolkTrySAPI(true);
+                if (g_tolkLoad) g_tolkLoad();
+                const wchar_t* sr = g_tolkDetect ? g_tolkDetect() : nullptr;
+                bool haveReader = (sr && sr[0]);
+                if (haveReader) lstrcpynW(g_reader, sr, 64);
+                else if (!allowSapi) lstrcpynW(g_reader, L"SAPI", 64);
+                if (haveReader || !allowSapi) {
+                    g_useTolk = true;
+                    lstrcpynA(g_backendUsed, haveReader ? "Tolk" : "Tolk (SAPI)", 32);
+                }
+            }
+        }
+    }
+    if (!g_useTolk && allowSapi) {
+        ISpVoice* voice = nullptr;
+        HRESULT hr = CoCreateInstance(kClsidSpVoice, nullptr, CLSCTX_ALL, kIidISpVoice, (void**)&voice);
+        if (hr >= 0 && voice) {
+            voice->SetRate(g_cfg.sapiRate);
+            voice->SetVolume((USHORT)g_cfg.sapiVolume);
+            g_sapiVoice = voice;
+            g_useSapi = true;
+            lstrcpynW(g_reader, L"SAPI5", 64);
+            lstrcpynA(g_backendUsed, "SAPI5", 32);
+        } else {
+            Log("SAPI5 init failed hr=0x%08x", (unsigned)hr);
+        }
+    }
+    char rb[64];
+    WideToUtf8(g_reader, rb, sizeof(rb));
+    Log("Speech: backend=%s reader=%s braille=%d sapiRate=%d sapiVol=%d",
+        g_backendUsed, rb, g_cfg.braille, g_cfg.sapiRate, g_cfg.sapiVolume);
+}
+
+static void SpeakDispatch(const wchar_t* text, bool interrupt) {
+    if (!text || !text[0]) return;
+    int ok = 0;
+    if (g_useTolk) {
+        if (g_cfg.braille && g_tolkOutput) ok = g_tolkOutput(text, interrupt) ? 1 : 0;
+        else if (g_tolkSpeak) ok = g_tolkSpeak(text, interrupt) ? 1 : 0;
+        else if (g_tolkOutput) ok = g_tolkOutput(text, interrupt) ? 1 : 0;
+    } else if (g_useSapi && g_sapiVoice) {
+        DWORD flags = SPF_ASYNC | SPF_IS_NOT_XML;
+        if (interrupt) flags |= SPF_PURGEBEFORESPEAK;
+        ok = (g_sapiVoice->Speak(text, flags, nullptr) >= 0) ? 1 : 0;
+    }
+    char u8[1024];
+    WideToUtf8(text, u8, sizeof(u8));
+    Log("[speak ok=%d] %s", ok, u8);
+}
+
+static void SpeechSilence() {
+    if (g_useTolk && g_tolkSilence) g_tolkSilence();
+    else if (g_useSapi && g_sapiVoice) g_sapiVoice->Speak(L"", SPF_ASYNC | SPF_PURGEBEFORESPEAK, nullptr);
+}
+
 static void Speak(const wchar_t* text, bool interrupt, bool dedupe = false) {
     if (!text || !text[0]) return;
     EnterCriticalSection(&g_speechCs);
     DWORD now = GetTickCount();
-    if (dedupe && lstrcmpW(text, g_lastSpoken) == 0 && (now - g_lastSpokenTick) < 700) {
+    if (dedupe && lstrcmpW(text, g_lastSpoken) == 0 && (now - g_lastSpokenTick) < (DWORD)g_cfg.dedupeMs) {
         LeaveCriticalSection(&g_speechCs);
         return;
     }
     lstrcpynW(g_lastSpoken, text, 1024);
     g_lastSpokenTick = now;
-    bool muted = g_muted != 0;
-    LeaveCriticalSection(&g_speechCs);
-    if (muted) {
+    if (g_muted) {
+        LeaveCriticalSection(&g_speechCs);
         Log("[speech suppressed: muted]");
         return;
     }
-    if (g_tolkOutput) {
-        bool ok = g_tolkOutput(text, interrupt);
-        char u8[1024];
-        WideToUtf8(text, u8, sizeof(u8));
-        Log("[speak ok=%d] %s", ok ? 1 : 0, u8);
-    } else {
-        Log("[speak] Tolk no disponible");
+    if (g_outCount == SPEECH_QCAP) {
+        // Drop the oldest queued message
+        g_outHead = (g_outHead + 1) % SPEECH_QCAP;
+        g_outCount--;
+    }
+    SpeechOut& it = g_outQ[g_outTail];
+    lstrcpynW(it.text, text, 1024);
+    it.interrupt = interrupt;
+    g_outTail = (g_outTail + 1) % SPEECH_QCAP;
+    g_outCount++;
+    LeaveCriticalSection(&g_speechCs);
+}
+
+// Called from the mod worker thread: dispatch queued speech in order.
+static void SpeechDrain() {
+    for (;;) {
+        SpeechOut it;
+        EnterCriticalSection(&g_speechCs);
+        if (g_outCount == 0) { LeaveCriticalSection(&g_speechCs); return; }
+        it = g_outQ[g_outHead];
+        g_outHead = (g_outHead + 1) % SPEECH_QCAP;
+        g_outCount--;
+        LeaveCriticalSection(&g_speechCs);
+        SpeakDispatch(it.text, it.interrupt);
     }
 }
 
@@ -1100,12 +1343,12 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
             g_uiMode = UI_CONTROL;
             g_batchMode = true; g_dirty = false; g_candValid = false;
             g_candLabel[0] = 0; g_candValue[0] = 0; g_candKey[0] = 0;
-            g_suppressUntil = now + 300;
+            g_suppressUntil = now + (DWORD)g_cfg.batchSuppressMs;
             g_lastBatchEventTick = now;
             g_burstCount = 0; g_burstStart = now;
         }
         if (g_batchMode) {
-            if (g_suppressUntil < now + 300) g_suppressUntil = now + 300;
+            if (g_suppressUntil < now + (DWORD)g_cfg.batchSuppressMs) g_suppressUntil = now + (DWORD)g_cfg.batchSuppressMs;
             g_lastBatchEventTick = now;
         }
         if (IsControlRowKey(keyCopy)) {
@@ -1160,7 +1403,7 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
             g_dirty = false; g_batchMode = false; g_candValid = false;
             g_burstCount = 0; g_burstStart = now;
         }
-        if (now - g_bcEventStart > 80) {
+        if (now - g_bcEventStart > (DWORD)g_cfg.batchQuietMs) {
             g_bcEventStart = now; g_bcActionEvents = 0; g_bcFrameFull = false;
         }
         g_bcActionEvents++;
@@ -1221,14 +1464,14 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
 
     // A new event after the batch quiet gap is a user-driven focus change,
     // not part of a screen-load retranslation batch: drop the stale candidate.
-    if (g_batchMode && (now - g_lastBatchEventTick) > 80) {
+    if (g_batchMode && (now - g_lastBatchEventTick) > (DWORD)g_cfg.batchQuietMs) {
         g_batchMode = false;
         g_candValid = false;
         g_dirty = false;
         if (isLabel) { g_burstStart = now; g_burstCount = 0; }
     }
     if (isLabel) {
-        if (now - g_burstStart > 150) {
+        if (now - g_burstStart > (DWORD)g_cfg.burstWindowMs) {
             g_burstStart = now;
             g_burstCount = 0;
             g_candValid = false;
@@ -1250,7 +1493,7 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
             g_dirty = false;
         }
         if (g_batchMode) {
-            if (g_suppressUntil < now + 300) g_suppressUntil = now + 300;
+            if (g_suppressUntil < now + (DWORD)g_cfg.batchSuppressMs) g_suppressUntil = now + (DWORD)g_cfg.batchSuppressMs;
             g_lastBatchEventTick = now;
         } else {
             g_dirty = true;
@@ -1266,7 +1509,7 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
             lstrcpynW(g_candKey, g_pendingTitleKey, 128);
         }
         if (g_batchMode) {
-            if (g_suppressUntil < now + 300) g_suppressUntil = now + 300;
+            if (g_suppressUntil < now + (DWORD)g_cfg.batchSuppressMs) g_suppressUntil = now + (DWORD)g_cfg.batchSuppressMs;
             g_lastBatchEventTick = now;
         } else {
             const wchar_t* d = DescGet(g_curLabelKey);
@@ -1293,7 +1536,7 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
             g_lastLabelKind = 1;
             g_lastLabelTick = now;
             if (g_batchMode) {
-                if (g_suppressUntil < now + 300) g_suppressUntil = now + 300;
+                if (g_suppressUntil < now + (DWORD)g_cfg.batchSuppressMs) g_suppressUntil = now + (DWORD)g_cfg.batchSuppressMs;
                 g_lastBatchEventTick = now;
             } else {
                 g_dirty = true;
@@ -1340,7 +1583,7 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
             if (!g_batchMode) { g_dirty = true; g_dirtyTick = now; }
         }
         if (g_batchMode) {
-            if (g_suppressUntil < now + 300) g_suppressUntil = now + 300;
+            if (g_suppressUntil < now + (DWORD)g_cfg.batchSuppressMs) g_suppressUntil = now + (DWORD)g_cfg.batchSuppressMs;
             g_lastBatchEventTick = now;
         }
     }
@@ -1513,6 +1756,109 @@ extern "C" __declspec(dllexport) int SDL_WaitEvent(void* event) {
 #define RVA_INVOKE_THUNK       0x2e46b0   // movie-wrapper Invoke thunk
 #define RVA_ISAVAIL_THUNK      0x2e4760   // movie-wrapper IsAvailable thunk
 #define RVA_SETRET_THUNK       0x2ea030   // movie-wrapper SetExternalInterfaceRetVal thunk
+#define RVA_SCREEN_LOAD        0x157d70   // UIManager::LoadScreen(this, screenId, param)
+#define RVA_SCREEN_TABLE       0x89e3b0   // const char* kScreenFiles[42]
+#define SCREEN_TABLE_COUNT     42
+
+// ---- Version / signature verification (kofxiv.exe v1.26 pinned by SHA-256) --
+static const unsigned char kExpectedExeSha256[32] = {
+    0x52,0x84,0x65,0xaa,0x54,0xcf,0xa4,0xa5,0x80,0xd2,0xce,0x8f,0xbb,0xb1,0xda,0x1c,
+    0x8d,0x47,0xfe,0x6f,0xce,0x01,0xed,0xac,0x89,0x38,0xcf,0x28,0x2a,0xae,0xfc,0xf1
+};
+static const char kExpectedExeHex[] = "528465aa54cfa4a580d2ce8fbbb1da1c8d47fe6fce01edac8938cf282aaefcf1";
+static bool g_versionOk = false;
+static bool g_hooksAllowed = false;
+static bool g_hookSigWarned = false;
+
+// Function prologues / thunk bodies / vtable slots for kofxiv.exe v1.26
+static const uint8_t kSigTranslate[] = {
+    0x40,0x55,0x41,0x54,0x41,0x57,0x48,0x8d,0xac,0x24,0xa0,0xc8,0xff,0xff,0xb8,0x60,0x38,0x00,0x00 };
+static const uint8_t kSigExiCb[] = {
+    0x40,0x55,0x56,0x57,0x48,0x83,0xec,0x70,0x48,0xc7,0x44,0x24,0x30,0xfe,0xff,0xff,0xff };
+static const uint8_t kSigFscCb[] = {
+    0x40,0x55,0x53,0x56,0x57,0x41,0x56,0x48,0x8d,0x6c,0x24,0xc9,0x48,0x81,0xec,0xa0,0x00,0x00,0x00 };
+static const uint8_t kSigInvokeThunk[] = {
+    0x48,0x8b,0x49,0x18,0x4c,0x8b,0x11,0x49,0xff,0xa2,0xc8,0x01,0x00,0x00 };
+static const uint8_t kSigAvailThunk[] = {
+    0x48,0x8b,0x49,0x18,0x48,0x8b,0x01,0x48,0xff,0xa0,0xb8,0x01,0x00,0x00 };
+static const uint8_t kSigSetRetThunk[] = {
+    0x48,0x8b,0x49,0x18,0x48,0x8b,0x01,0x48,0xff,0xa0,0x48,0x01,0x00,0x00 };
+static const uint8_t kSigScreenLoad[] = {
+    0x40,0x55,0x56,0x57,0x48,0x81,0xec,0x90,0x00,0x00,0x00,
+    0x48,0xc7,0x44,0x24,0x50,0xfe,0xff,0xff,0xff };
+static const uintptr_t kTrVtSlots[5]  = { 0x274730, 0xbbaa0, 0x2747a0, 0x2759c0, 0x275a00 };
+static const uintptr_t kExiVtSlots[2] = { 0x278840, 0x278650 };
+static const uintptr_t kFscVtSlots[2] = { 0x2788e0, 0x278740 };
+
+static bool FileSha256(const wchar_t* path, unsigned char out[32]) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
+    if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) >= 0) {
+        HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            static unsigned char buf[65536];
+            DWORD got = 0;
+            bool readOk = true;
+            while (ReadFile(f, buf, sizeof(buf), &got, nullptr) && got > 0) {
+                if (BCryptHashData(hash, buf, got, 0) < 0) { readOk = false; break; }
+            }
+            CloseHandle(f);
+            if (readOk && BCryptFinishHash(hash, out, 32, 0) >= 0) ok = true;
+        }
+        BCryptDestroyHash(hash);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+static void Hex32(const unsigned char* d, char* out) {
+    static const char* H = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) { out[i * 2] = H[d[i] >> 4]; out[i * 2 + 1] = H[d[i] & 15]; }
+    out[64] = 0;
+}
+
+static bool CheckSigAt(uintptr_t va, const uint8_t* sig, size_t len) {
+    uint8_t tmp[32];
+    if (len > sizeof(tmp)) len = sizeof(tmp);
+    if (!SafeMem((const void*)va, tmp, len)) return false;
+    return memcmp(tmp, sig, len) == 0;
+}
+
+static bool CheckVtable(uintptr_t rva, const uintptr_t* slots, int n) {
+    for (int i = 0; i < n; i++) {
+        uintptr_t got = 0;
+        if (!SafeMem((const void*)(g_base + rva + (uintptr_t)i * 8), &got, 8)) return false;
+        if (got != g_base + slots[i]) return false;
+    }
+    return true;
+}
+
+static void VerifyGameVersion() {
+    wchar_t exePath[MAX_PATH] = { 0 };
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    unsigned char hash[32];
+    char hex[65];
+    hex[0] = 0;
+    bool hashed = FileSha256(exePath, hash);
+    if (hashed) {
+        Hex32(hash, hex);
+        g_versionOk = (memcmp(hash, kExpectedExeSha256, 32) == 0);
+    } else {
+        lstrcpynA(hex, "(hash error)", 65);
+        g_versionOk = false;
+    }
+    Log("exe sha256=%s expected=%s match=%d", hex, kExpectedExeHex, g_versionOk ? 1 : 0);
+    if (!g_versionOk && !g_cfg.forceHooks) {
+        Log("UNSUPPORTED kofxiv.exe: build targets v1.26. Hooks disabled ([Debug] ForceHooks=1 overrides).");
+        g_hooksAllowed = false;
+    } else {
+        if (!g_versionOk) Log("WARNING: ForceHooks=1 on unverified exe; per-hook signature checks still apply");
+        g_hooksAllowed = true;
+    }
+}
 
 // ---- TranslatorImpl::Translate hook ---------------------------------------
 typedef void (*TranslateFn)(void* self, void* info);
@@ -1908,12 +2254,11 @@ static void WriteAbsJmp(uint8_t* dst, void* target, int patchLen) {
 
 // Install a 14-byte (4+3+7) thunk hook. The stolen bytes end in a jmp, so the
 // trampoline just replicates the original thunk verbatim.
-static bool InstallThunkHook(uintptr_t rva, uint8_t* trampBuf, size_t trampSize, void* detour) {
+static bool InstallThunkHook(uintptr_t rva, const uint8_t* sig, uint8_t* trampBuf, size_t trampSize, void* detour) {
     uint8_t* src = (uint8_t*)(g_base + rva);
     const int STOLEN = 14;
-    // sanity: 48 8b 49 18 ... 48/4c 8b .. .. ff a? ?? ?? 00 00
-    if (src[0] != 0x48 || src[1] != 0x8b || src[2] != 0x49 || src[3] != 0x18) {
-        Log("HOOK thunk 0x%08x: unexpected prologue", (unsigned)rva);
+    if (!CheckSigAt(g_base + rva, sig, (size_t)STOLEN)) {
+        Log("HOOK thunk 0x%08x: signature mismatch; skipped", (unsigned)rva);
         return false;
     }
     if (trampSize < (size_t)STOLEN + 16) return false;
@@ -1923,6 +2268,61 @@ static bool InstallThunkHook(uintptr_t rva, uint8_t* trampBuf, size_t trampSize,
     char h1[20], h2[20];
     Log("HOOK thunk 0x%08x -> detour 0x%s (tramp 0x%s)", (unsigned)rva, Hex64(h1, (uintptr_t)detour), Hex64(h2, (uintptr_t)trampBuf));
     return true;
+}
+
+// Generic function-entry hook: steals `stolen` bytes (must be whole instructions
+// with no RIP-relative operands), replicates them in a trampoline and returns.
+static bool InstallAbsHook(uintptr_t rva, const uint8_t* sig, size_t sigLen, int stolen,
+                           uint8_t* trampBuf, size_t trampSize, void* detour) {
+    uint8_t* src = (uint8_t*)(g_base + rva);
+    if (stolen < 12) return false;
+    if (!CheckSigAt(g_base + rva, sig, sigLen)) {
+        Log("HOOK 0x%08x: signature mismatch; skipped", (unsigned)rva);
+        return false;
+    }
+    if (trampSize < (size_t)stolen + 16) return false;
+    memcpy(trampBuf, src, stolen);
+    WriteAbsJmp(trampBuf + stolen, (void*)(g_base + rva + stolen), 12);
+    WriteAbsJmp(src, detour, stolen);
+    char h1[20], h2[20];
+    Log("HOOK 0x%08x -> detour 0x%s (tramp 0x%s, %d bytes stolen)",
+        (unsigned)rva, Hex64(h1, (uintptr_t)detour), Hex64(h2, (uintptr_t)trampBuf), stolen);
+    return true;
+}
+
+// ---- Screen load hook (structured screen identity) ---------------------------
+// kofxiv.exe v1.26: 0x157d70 takes (uiObj, screenId, param), maps screenId through
+// the 42-entry table at 0x89e3b0 ("ui/00_StartUp.gfx", "ui/01_Menu.gfx", ...) and
+// creates/loads the corresponding Scaleform movie. Hooking it gives the exact
+// screen transition independent of translation bursts.
+typedef void (*ScreenLoadFn)(void* self, int screenId, void* param);
+static ScreenLoadFn g_screenLoadOrig = nullptr;
+static volatile LONG g_curScreenId = -1;
+static char g_curScreenFile[64] = { 0 };
+static DWORD g_lastScreenTick = 0;
+
+static void ReadScreenFileName(int screenId, char* out, int cap) {
+    out[0] = 0;
+    if (screenId < 0 || screenId >= SCREEN_TABLE_COUNT) return;
+    uintptr_t sp = 0;
+    if (!SafeMem((const void*)(g_base + RVA_SCREEN_TABLE + (uintptr_t)screenId * 8), &sp, 8) || !sp) return;
+    SafeReadStr((const char*)sp, out, cap);
+    // Strip the leading "ui/" so logs/state carry just the movie name.
+    if (out[0] == 'u' && out[1] == 'i' && out[2] == '/') {
+        int i = 0;
+        while (out[3 + i] && i < cap - 1) { out[i] = out[3 + i]; i++; }
+        out[i] = 0;
+    }
+}
+
+static void HookScreenLoad(void* self, int screenId, void* param) {
+    if (g_screenLoadOrig) g_screenLoadOrig(self, screenId, param);
+    char fname[64];
+    ReadScreenFileName(screenId, fname, sizeof(fname));
+    g_curScreenId = screenId;
+    lstrcpynA(g_curScreenFile, fname[0] ? fname : "?", 64);
+    g_lastScreenTick = GetTickCount();
+    Log("SCREEN id=%d file=\"%s\"", screenId, g_curScreenFile);
 }
 
 // ---- Vtable instance scanning + swapping -------------------------------------
@@ -1989,46 +2389,62 @@ static bool ObjStillHooked(uintptr_t obj, const uintptr_t* ourVt) {
 }
 
 static void TryInstallVtableHooks() {
+    if (!g_hooksAllowed) return;
     // TranslatorImpl
     if (!g_trObj) {
-        uintptr_t obj = FindVtableInstance(g_base + RVA_TRANSLATOR_VTABLE);
-        if (obj) {
-            const uintptr_t* orig = (const uintptr_t*)(g_base + RVA_TRANSLATOR_VTABLE);
-            for (int i = 0; i < 5; i++) g_trVt[i] = orig[i];
-            g_trVt[5] = 0;
-            g_translateOrig = (TranslateFn)(g_base + RVA_TRANSLATE_IMPL);
-            g_trVt[2] = (uintptr_t)&HookTranslate;
-            if (SwapVtable(obj, g_trVt)) {
-                g_trObj = obj;
-                char hx[20]; Log("HOOK TranslatorImpl instance @0x%s (vtable swapped)", Hex64(hx, obj));
+        if (!CheckVtable(RVA_TRANSLATOR_VTABLE, kTrVtSlots, 5) ||
+            !CheckSigAt(g_base + RVA_TRANSLATE_IMPL, kSigTranslate, sizeof(kSigTranslate))) {
+            if (!g_hookSigWarned) { Log("HOOK TranslatorImpl: vtable/signature mismatch; skipped"); g_hookSigWarned = true; }
+        } else {
+            uintptr_t obj = FindVtableInstance(g_base + RVA_TRANSLATOR_VTABLE);
+            if (obj) {
+                const uintptr_t* orig = (const uintptr_t*)(g_base + RVA_TRANSLATOR_VTABLE);
+                for (int i = 0; i < 5; i++) g_trVt[i] = orig[i];
+                g_trVt[5] = 0;
+                g_translateOrig = (TranslateFn)(g_base + RVA_TRANSLATE_IMPL);
+                g_trVt[2] = (uintptr_t)&HookTranslate;
+                if (SwapVtable(obj, g_trVt)) {
+                    g_trObj = obj;
+                    char hx[20]; Log("HOOK TranslatorImpl instance @0x%s (vtable swapped)", Hex64(hx, obj));
+                }
             }
         }
     }
     // Exi
     if (!g_exiObj) {
-        uintptr_t obj = FindVtableInstance(g_base + RVA_EXI_VTABLE);
-        if (obj) {
-            const uintptr_t* orig = (const uintptr_t*)(g_base + RVA_EXI_VTABLE);
-            for (int i = 0; i < 2; i++) g_exiVt[i] = orig[i];
-            g_exiOrig = (ExiFn)(g_base + RVA_EXI_CALLBACK);
-            g_exiVt[1] = (uintptr_t)&HookExi;
-            if (SwapVtable(obj, g_exiVt)) {
-                g_exiObj = obj;
-                char hx[20]; Log("HOOK Exi instance @0x%s (vtable swapped)", Hex64(hx, obj));
+        if (!CheckVtable(RVA_EXI_VTABLE, kExiVtSlots, 2) ||
+            !CheckSigAt(g_base + RVA_EXI_CALLBACK, kSigExiCb, sizeof(kSigExiCb))) {
+            if (!g_hookSigWarned) { Log("HOOK Exi: vtable/signature mismatch; skipped"); g_hookSigWarned = true; }
+        } else {
+            uintptr_t obj = FindVtableInstance(g_base + RVA_EXI_VTABLE);
+            if (obj) {
+                const uintptr_t* orig = (const uintptr_t*)(g_base + RVA_EXI_VTABLE);
+                for (int i = 0; i < 2; i++) g_exiVt[i] = orig[i];
+                g_exiOrig = (ExiFn)(g_base + RVA_EXI_CALLBACK);
+                g_exiVt[1] = (uintptr_t)&HookExi;
+                if (SwapVtable(obj, g_exiVt)) {
+                    g_exiObj = obj;
+                    char hx[20]; Log("HOOK Exi instance @0x%s (vtable swapped)", Hex64(hx, obj));
+                }
             }
         }
     }
     // Fsc
     if (!g_fscObj) {
-        uintptr_t obj = FindVtableInstance(g_base + RVA_FSC_VTABLE);
-        if (obj) {
-            const uintptr_t* orig = (const uintptr_t*)(g_base + RVA_FSC_VTABLE);
-            for (int i = 0; i < 2; i++) g_fscVt[i] = orig[i];
-            g_fscOrig = (FscFn)(g_base + RVA_FSC_CALLBACK);
-            g_fscVt[1] = (uintptr_t)&HookFsc;
-            if (SwapVtable(obj, g_fscVt)) {
-                g_fscObj = obj;
-                char hx[20]; Log("HOOK Fsc instance @0x%s (vtable swapped)", Hex64(hx, obj));
+        if (!CheckVtable(RVA_FSC_VTABLE, kFscVtSlots, 2) ||
+            !CheckSigAt(g_base + RVA_FSC_CALLBACK, kSigFscCb, sizeof(kSigFscCb))) {
+            if (!g_hookSigWarned) { Log("HOOK Fsc: vtable/signature mismatch; skipped"); g_hookSigWarned = true; }
+        } else {
+            uintptr_t obj = FindVtableInstance(g_base + RVA_FSC_VTABLE);
+            if (obj) {
+                const uintptr_t* orig = (const uintptr_t*)(g_base + RVA_FSC_VTABLE);
+                for (int i = 0; i < 2; i++) g_fscVt[i] = orig[i];
+                g_fscOrig = (FscFn)(g_base + RVA_FSC_CALLBACK);
+                g_fscVt[1] = (uintptr_t)&HookFsc;
+                if (SwapVtable(obj, g_fscVt)) {
+                    g_fscObj = obj;
+                    char hx[20]; Log("HOOK Fsc instance @0x%s (vtable swapped)", Hex64(hx, obj));
+                }
             }
         }
     }
@@ -2045,59 +2461,58 @@ static DWORD WINAPI InitThread(LPVOID) {
         WriteFile(g_logHandle, bom, 3, &w, nullptr);
     }
     Log("============================================================");
-    Log("KOF XIV Accessibility Mod - hook logger (Phase 2)");
+    Log("KOF XIV Accessibility Mod - init");
     {
         char dirU8[MAX_PATH * 3];
         WideToUtf8(g_dir, dirU8, sizeof(dirU8));
         Log("gameDir = %s", dirU8);
         { char hx[20]; Log("image base = 0x%s", Hex64(hx, g_base)); }
     }
+    LoadConfig();
+    Log("config: enabled=%d log=%d backend=%s braille=%d dedupe=%d debounce=%d quiet=%d burst=%d suppress=%d dialog=%d",
+        g_cfg.enabled, g_cfg.logEnabled, g_cfg.backend, g_cfg.braille,
+        g_cfg.dedupeMs, g_cfg.debounceMs, g_cfg.batchQuietMs, g_cfg.burstWindowMs,
+        g_cfg.batchSuppressMs, g_cfg.dialogMs);
 
-    // Inline thunk hooks (trampolines must be executable)
-    uint8_t* trampInvoke = (uint8_t*)VirtualAlloc(nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    uint8_t* trampAvail  = (uint8_t*)VirtualAlloc(nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (trampInvoke && InstallThunkHook(RVA_INVOKE_THUNK, trampInvoke, 128, (void*)&HookInvoke))
-        g_invokeOrig = (InvokeFn)trampInvoke;
-    if (trampAvail && InstallThunkHook(RVA_ISAVAIL_THUNK, trampAvail, 128, (void*)&HookIsAvailable))
-        g_availOrig = (AvailFn)trampAvail;
-    uint8_t* trampSetRet = (uint8_t*)VirtualAlloc(nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (trampSetRet && InstallThunkHook(RVA_SETRET_THUNK, trampSetRet, 128, (void*)&HookSetRet))
-        g_setRetOrig = (SetRetFn)trampSetRet;
-
-    wchar_t tolkPath[MAX_PATH];
-    JoinPath(tolkPath, MAX_PATH, g_dir, L"\\Tolk.dll");
-    g_tolk = LoadLibraryW(tolkPath);
-    if (!g_tolk) {
-        DWORD e = GetLastError();
-        Log("LoadLibrary(Tolk.dll) failed err=%lu", e);
+    if (!g_cfg.enabled) {
+        Log("Mod disabled by kofxiv_a11y.ini ([General] Enabled=0); no hooks installed.");
+        g_hooksAllowed = false;
     } else {
-        g_tolkLoad      = (TolkVoidFn)GetProcAddress(g_tolk, "Tolk_Load");
-        g_tolkUnload    = (TolkVoidFn)GetProcAddress(g_tolk, "Tolk_Unload");
-        g_tolkIsLoaded  = (TolkBoolFn)GetProcAddress(g_tolk, "Tolk_IsLoaded");
-        g_tolkTrySAPI   = (TolkTrySAPIFn)GetProcAddress(g_tolk, "Tolk_TrySAPI");
-        g_tolkDetect    = (TolkDetectFn)GetProcAddress(g_tolk, "Tolk_DetectScreenReader");
-        g_tolkOutput    = (TolkOutputFn)GetProcAddress(g_tolk, "Tolk_Output");
-        g_tolkSilence   = (TolkSilenceFn)GetProcAddress(g_tolk, "Tolk_Silence");
-        if (g_tolkTrySAPI) g_tolkTrySAPI(true);
-        if (g_tolkLoad) g_tolkLoad();
-        if (g_tolkDetect) {
-            const wchar_t* sr = g_tolkDetect();
-            if (sr && sr[0]) lstrcpynW(g_reader, sr, 64);
-        }
-        char rb[64];
-        WideToUtf8(g_reader, rb, sizeof(rb));
-        Log("Tolk loaded=%d reader=%s", (g_tolkIsLoaded && g_tolkIsLoaded()) ? 1 : 0, rb);
+        VerifyGameVersion();
     }
 
+    // Inline thunk hooks (trampolines must be executable)
+    if (g_hooksAllowed) {
+        uint8_t* trampInvoke = (uint8_t*)VirtualAlloc(nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        uint8_t* trampAvail  = (uint8_t*)VirtualAlloc(nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        uint8_t* trampSetRet = (uint8_t*)VirtualAlloc(nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (trampInvoke && InstallThunkHook(RVA_INVOKE_THUNK, kSigInvokeThunk, trampInvoke, 128, (void*)&HookInvoke))
+            g_invokeOrig = (InvokeFn)trampInvoke;
+        if (trampAvail && InstallThunkHook(RVA_ISAVAIL_THUNK, kSigAvailThunk, trampAvail, 128, (void*)&HookIsAvailable))
+            g_availOrig = (AvailFn)trampAvail;
+        if (trampSetRet && InstallThunkHook(RVA_SETRET_THUNK, kSigSetRetThunk, trampSetRet, 128, (void*)&HookSetRet))
+            g_setRetOrig = (SetRetFn)trampSetRet;
+        // Structured screen-load hook (prologue: push rbp/rsi/rdi; sub rsp,0x90; mov [rsp+0x50],-2 = 20 bytes)
+        uint8_t* trampScreen = (uint8_t*)VirtualAlloc(nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (trampScreen && InstallAbsHook(RVA_SCREEN_LOAD, kSigScreenLoad, sizeof(kSigScreenLoad), 20,
+                                          trampScreen, 128, (void*)&HookScreenLoad))
+            g_screenLoadOrig = (ScreenLoadFn)trampScreen;
+    }
+
+    SpeechInit();
+
     Sleep(300);
-    Speak(L"Mod de accesibilidad KOF 14 cargado. Prueba de lector activa.", true);
+    if (g_cfg.enabled) {
+        if (g_hooksAllowed) Speak(L"Mod de accesibilidad KOF 14 cargado. Prueba de lector activa.", true);
+        else Speak(L"Mod de accesibilidad KOF 14: version del juego no soportada. Hooks desactivados.", true);
+    }
 
     DWORD startTick = GetTickCount();
     DWORD nextScan = startTick + 1500;
     int scans = 0;
     DWORD nextRecheck = startTick + 3000;
 
-    bool f1 = false, f11 = false, f12 = false, ctrl = false;
+    bool hkStatus = false, hkRepeat = false, hkRepeat11 = false, hkMute = false, ctrl = false;
     while (!g_stop) {
         Sleep(25);
         DWORD now = GetTickCount();
@@ -2126,7 +2541,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                 doSpeak = true;
             }
             // Command list: character selector speech
-            if (!doSpeak && g_cmdOpen && g_cmdCharEvtDirty && (now - g_cmdCharEvtTick) >= 130) {
+            if (!doSpeak && g_cmdOpen && g_cmdCharEvtDirty && (now - g_cmdCharEvtTick) >= (DWORD)g_cfg.dialogMs) {
                 g_cmdCharEvtDirty = false;
                 int cnt = g_cmdCharEvtCount, seen = g_cmdCharEvtSeen;
                 g_cmdCharEvtCount = 0; g_cmdCharEvtSeen = 0;
@@ -2143,7 +2558,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                 }
             }
             // Command list: page entries (title/headings/move names/commands)
-            if (!doSpeak && g_cmdOpen && g_cmdPagePending && (now - g_cmdPageTick) >= 140) {
+            if (!doSpeak && g_cmdOpen && g_cmdPagePending && (now - g_cmdPageTick) >= (DWORD)g_cfg.debounceMs) {
                 g_cmdPagePending = false;
                 if (g_cmdLevel == 1 && g_cmdMoveCount > 0) {
                     out[0] = 0;
@@ -2173,7 +2588,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                 }
             }
             // Dialog: initial question + options
-            if (!doSpeak && g_dialogActive && g_dialogCollect && g_dialogOpenPending && (now - g_dialogCollectTick) >= 130) {
+            if (!doSpeak && g_dialogActive && g_dialogCollect && g_dialogOpenPending && (now - g_dialogCollectTick) >= (DWORD)g_cfg.dialogMs) {
                 g_dialogFocusKey[0] = 0; g_dialogFocusLabel[0] = 0;
                 int pick = -1;
                 // Default focus/preferred order: explicit cancel > NO > last option
@@ -2211,7 +2626,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                 }
             }
             // ScreenMenu (pause) block processing
-            if (!doSpeak && g_smOpen && g_smEvtDirty && (now - g_smEvtTick) >= 140) {
+            if (!doSpeak && g_smOpen && g_smEvtDirty && (now - g_smEvtTick) >= (DWORD)g_cfg.debounceMs) {
                 int n = g_smEvtCount;
                 wchar_t sOut[2048]; sOut[0] = 0;
                 bool smallMov = (n >= 2 && n <= 4 && g_smFocusKey[0] && lstrcmpW(g_smEvt[0].key, g_smFocusKey) == 0);
@@ -2304,7 +2719,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                     g_candValid = false;
                     g_dirty = false;
                 }
-            } else if (!doSpeak && g_dirty && (now - g_dirtyTick) >= 140) {
+            } else if (!doSpeak && g_dirty && (now - g_dirtyTick) >= (DWORD)g_cfg.debounceMs) {
                 if (g_curLabel[0]) {
                     out[0] = 0;
                     lstrcpynW(out, g_curLabel, 1900);
@@ -2331,7 +2746,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                 doSpeak = true;
                 g_bcOpenPending = false;
                 g_bcNavDirty = false;
-            } else if (!doSpeak && g_uiMode == UI_BUTTONCFG && g_bcNavDirty && !g_bcFrameFull && g_bcNavIdx >= 0 && (now - g_bcNavTick) >= 140) {
+            } else if (!doSpeak && g_uiMode == UI_BUTTONCFG && g_bcNavDirty && !g_bcFrameFull && g_bcNavIdx >= 0 && (now - g_bcNavTick) >= (DWORD)g_cfg.debounceMs) {
                 g_bcFocusIdx = g_bcNavIdx;
                 lstrcpynW(g_bcFocusLabel, g_bcNavLabel, 128);
                 g_bcNavDirty = false;
@@ -2367,34 +2782,39 @@ static DWORD WINAPI InitThread(LPVOID) {
 
         bool c = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
         if (c && !ctrl) {
-            if (g_tolkSilence) g_tolkSilence();
+            SpeechSilence();
             Log("hotkey Ctrl: silence");
         }
         ctrl = c;
 
-        bool k1 = (GetAsyncKeyState(VK_F1) & 0x8000) != 0;
-        if (k1 && !f1) {
-            wchar_t msg[256];
+        bool kStatus = (g_cfg.statusVk && (GetAsyncKeyState(g_cfg.statusVk) & 0x8000) != 0);
+        if (kStatus && !hkStatus) {
+            wchar_t msg[320];
             if (g_muted) wsprintfW(msg, L"Mod de accesibilidad K O F 14 activo. Lector: %s. Voz silenciada.", g_reader);
             else         wsprintfW(msg, L"Mod de accesibilidad K O F 14 activo. Lector: %s.", g_reader);
+            if (!g_versionOk) lstrcatW(msg, L" Version del juego no soportada: hooks desactivados.");
             Speak(msg, true);
         }
-        f1 = k1;
+        hkStatus = kStatus;
 
-        bool k11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
-        if (k11 && !f11) {
-            Log("hotkey F11: repeat");
+        bool kRepeat = (g_cfg.repeatVk && (GetAsyncKeyState(g_cfg.repeatVk) & 0x8000) != 0);
+        bool kRepeat11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+        if ((kRepeat && !hkRepeat) || (kRepeat11 && !hkRepeat11)) {
+            Log("hotkey repeat");
             if (g_lastSpoken[0]) Speak(g_lastSpoken, true);
         }
-        f11 = k11;
+        hkRepeat = kRepeat;
+        hkRepeat11 = kRepeat11;
 
-        bool k12 = (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
-        if (k12 && !f12) {
+        bool kMute = (g_cfg.muteVk && (GetAsyncKeyState(g_cfg.muteVk) & 0x8000) != 0);
+        if (kMute && !hkMute) {
             g_muted = g_muted ? 0 : 1;
-            Log("hotkey F12: muted=%ld", g_muted);
+            Log("hotkey mute: muted=%ld", g_muted);
             if (!g_muted) Speak(L"Voz activada.", true);
         }
-        f12 = k12;
+        hkMute = kMute;
+
+        SpeechDrain();
     }
     return 0;
 }
