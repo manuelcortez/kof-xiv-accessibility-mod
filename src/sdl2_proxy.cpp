@@ -201,8 +201,9 @@ struct Config {
     int statusVk;
     int repeatVk;
     int muteVk;
+    int langPref;          // -1 auto, 0 es, 1 en
 };
-static Config g_cfg = { 1, 1, 0, "auto", 2, 100, 1, 700, 140, 80, 150, 300, 130, VK_F1, VK_F6, VK_F12 };
+static Config g_cfg = { 1, 1, 0, "auto", 2, 100, 1, 700, 140, 80, 150, 300, 130, VK_F1, VK_F6, VK_F12, -1 };
 
 static int ClampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -237,6 +238,8 @@ static const char kDefaultIni[] =
     "[Speech]\r\n"
     "; auto = Tolk screen reader, SAPI5 fallback | tolk | sapi\r\n"
     "Backend=auto\r\n"
+    "; Language of the mod's own messages: auto (follow the game), es, en\r\n"
+    "Language=auto\r\n"
     "; SAPI5 fallback settings (rate -10..10, volume 0..100)\r\n"
     "SapiRate=2\r\n"
     "SapiVolume=100\r\n"
@@ -286,6 +289,10 @@ static void LoadConfig() {
     GetPrivateProfileStringW(L"Speech", L"Backend", L"auto", tmp, 64, path);
     WideToUtf8(tmp, g_cfg.backend, sizeof(g_cfg.backend));
     for (char* p = g_cfg.backend; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
+    GetPrivateProfileStringW(L"Speech", L"Language", L"auto", tmp, 64, path);
+    if ((tmp[0] == L'e' || tmp[0] == L'E') && (tmp[1] == L's' || tmp[1] == L'S')) g_cfg.langPref = 0;
+    else if ((tmp[0] == L'e' || tmp[0] == L'E') && (tmp[1] == L'n' || tmp[1] == L'N')) g_cfg.langPref = 1;
+    else g_cfg.langPref = -1;
     g_cfg.sapiRate = ClampInt((int)GetPrivateProfileIntW(L"Speech", L"SapiRate", 2, path), -10, 10);
     g_cfg.sapiVolume = ClampInt((int)GetPrivateProfileIntW(L"Speech", L"SapiVolume", 100, path), 0, 100);
     g_cfg.braille = GetPrivateProfileIntW(L"Speech", L"EnableBraille", 1, path) != 0;
@@ -343,6 +350,139 @@ struct SpeechOut { wchar_t text[1024]; bool interrupt; };
 static const int SPEECH_QCAP = 32;
 static SpeechOut g_outQ[SPEECH_QCAP];
 static int g_outHead = 0, g_outTail = 0, g_outCount = 0;
+
+// ---- i18n for the mod's own messages ---------------------------------------
+// Text that comes from the game (menus, descriptions, titles) is already
+// localized by the game itself; these are the strings the mod adds on top.
+enum Lang { LANG_ES = 0, LANG_EN = 1 };
+static volatile LONG g_lang = LANG_EN;
+
+enum MsgId {
+    MSG_STARTUP_BANNER,
+    MSG_STARTUP_UNSUPPORTED,
+    MSG_STATUS_BASE,
+    MSG_STATUS_MUTED,
+    MSG_STATUS_UNSUPPORTED,
+    MSG_VOICE_ON,
+    MSG_CMD_OPEN,
+    MSG_CMD_LIST_TITLE,
+    MSG_CMD_SELECT_CHAR,
+    MSG_CMD_LIST_START,
+    MSG_CMD_LIST_END,
+    MSG_CMD_ONE_MOVE,
+    MSG_CMD_N_MOVES,
+    MSG_CMD_LIST_FALLBACK,
+    MSG_CMD_POS,
+    MSG_KEY_UNASSIGNED,
+    MSG_KEY_UNKNOWN,
+    MSG_BC_PRESS_KEY,
+    MSG_BC_ACTION,
+    MSG_BC_ASSIGNED,
+    MSG_BC_CLEAR,
+    MSG_BC_KEY,
+    MSG_KEYBOARD,
+    MSG_STATE_ON,
+    MSG_STATE_OFF,
+    MSG_KEYDATA_PREFIX,
+    MSG_WINNER_P1,
+    MSG_WINNER_P2,
+    MSG_DRAW,
+    MSG_DIALOG_OPTIONS,
+    MSG_DIALOG_FOCUS,
+    MSG_MENU_FALLBACK,
+    MSG_UNKNOWN_READER,
+    MSG_COUNT
+};
+static const wchar_t* const kMsgEs[MSG_COUNT] = {
+    L"Mod de accesibilidad KOF 14 cargado. Prueba de lector activa.",
+    L"Mod de accesibilidad KOF 14: version del juego no soportada. Hooks desactivados.",
+    L"Mod de accesibilidad K O F 14 activo. Lector: %s.",
+    L"Mod de accesibilidad K O F 14 activo. Lector: %s. Voz silenciada.",
+    L" Version del juego no soportada: hooks desactivados.",
+    L"Voz activada.",
+    L"Lista de comandos. Selecciona un personaje",
+    L"LISTA DE COMANDOS",
+    L"Selecci\u00f3n de personaje",
+    L"Principio de la lista.",
+    L"Final de la lista.",
+    L"1 movimiento. ",
+    L"%d movimientos. ",
+    L"Lista de comandos",
+    L" (%d de %d)",
+    L"sin asignar",
+    L"tecla desconocida",
+    L"Pulsa una tecla para asignar: ",
+    L"accion",
+    L". Asignado a ",
+    L"Sin asignar: ",
+    L". Tecla: ",
+    L"Teclado",
+    L"ACTIVADO",
+    L"DESACTIVADO",
+    L"Datos clave. ",
+    L"Ganador: PLAYER 1",
+    L"Ganador: PLAYER 2",
+    L"Empate",
+    L". Opciones: ",
+    L". En foco: ",
+    L"Men\u00fa",
+    L"desconocido",
+};
+static const wchar_t* const kMsgEn[MSG_COUNT] = {
+    L"KOF 14 accessibility mod loaded. Screen reader test.",
+    L"KOF 14 accessibility mod: unsupported game version. Hooks disabled.",
+    L"K O F 14 accessibility mod active. Reader: %s.",
+    L"K O F 14 accessibility mod active. Reader: %s. Speech muted.",
+    L" Unsupported game version: hooks disabled.",
+    L"Speech on.",
+    L"Move list. Select a character",
+    L"MOVE LIST",
+    L"Character select",
+    L"Start of list.",
+    L"End of list.",
+    L"1 move. ",
+    L"%d moves. ",
+    L"Move list",
+    L" (%d of %d)",
+    L"unassigned",
+    L"unknown key",
+    L"Press a key to assign: ",
+    L"action",
+    L". Assigned to ",
+    L"Unassigned: ",
+    L". Key: ",
+    L"Keyboard",
+    L"ON",
+    L"OFF",
+    L"Key data. ",
+    L"Winner: PLAYER 1",
+    L"Winner: PLAYER 2",
+    L"Draw",
+    L". Options: ",
+    L". Focused: ",
+    L"Menu",
+    L"unknown",
+};
+
+static const wchar_t* Tr(MsgId id) {
+    return (g_lang == LANG_EN ? kMsgEn : kMsgEs)[id];
+}
+
+static void UpdateLangFromGameLang() {
+    if (g_cfg.langPref == 0) { g_lang = LANG_ES; return; }
+    if (g_cfg.langPref == 1) { g_lang = LANG_EN; return; }
+    bool es = (g_gameLang[0] == 'e' && g_gameLang[1] == 's');
+    g_lang = es ? LANG_ES : LANG_EN;
+}
+
+static void InitLanguage() {
+    // Fallback before the game language is known: Windows UI language.
+    LANGID lid = GetUserDefaultUILanguage();
+    g_lang = (PRIMARYLANGID(lid) == LANG_SPANISH) ? LANG_ES : LANG_EN;
+    if (g_cfg.langPref == 0) g_lang = LANG_ES;
+    else if (g_cfg.langPref == 1) g_lang = LANG_EN;
+    Log("lang: pref=%d initial=%s", g_cfg.langPref, g_lang == LANG_ES ? "es" : "en");
+}
 
 // ---- Menu reader state (Phase 3) -------------------------------------------
 static wchar_t g_curLabel[512] = { 0 };
@@ -502,7 +642,7 @@ static int     g_bcActionEvents = 0;
 static bool    g_bcFrameFull = false;
 static bool    g_bcOpenPending = false;
 static DWORD   g_bcOpenTick = 0;
-static wchar_t g_bcDeviceName[64] = L"Teclado";
+static wchar_t g_bcDeviceName[64] = { 0 };
 static int     g_pendingBcPlayer = 1;
 
 // Unsaved binding overrides (keys assigned during current Options session)
@@ -637,31 +777,47 @@ static void Sanitize(char* s) {
 }
 
 static const wchar_t* CmdImgName(const wchar_t* name) {
-    struct Ent { const wchar_t* n; const wchar_t* t; };
+    struct Ent { const wchar_t* n; const wchar_t* es; const wchar_t* en; };
     static const Ent tab[] = {
-        { L"cmd_10_s", L"arriba" }, { L"cmd_11_s", L"arriba derecha" }, { L"cmd_12_s", L"derecha" },
-        { L"cmd_13_s", L"abajo derecha" }, { L"cmd_14_s", L"abajo" }, { L"cmd_15_s", L"abajo izquierda" },
-        { L"cmd_16_s", L"izquierda" }, { L"cmd_17_s", L"arriba izquierda" },
-        { L"cmd_18_s", L"HP" }, { L"cmd_19_s", L"HK" }, { L"cmd_20_s", L"LP" }, { L"cmd_21_s", L"LK" },
-        { L"cmd_22_s", L"EX" }, { L"cmd_23_s", L"Super Cancel" }, { L"cmd_24_s", L"Advanced Cancel" },
-        { L"cmd_25_s", L"Special" }, { L"cmd_26_s", L"más" }, { L"cmd_27_s", L"o" },
-        { L"cmd_28_s", L"cerca" }, { L"cmd_29_s", L"en el aire" }, { L"cmd_30_s", L"cerca en el aire" },
-        { L"cmd_31_s", L"también en el aire" }, { L"cmd_32_s", L"durante izquierda" },
-        { L"cmd_33_s", L"durante derecha" }, { L"cmd_34_s", L"rápidamente" },
-        { L"cmd_35_s", L"también rápidamente" }, { L"cmd_36_s", L"más" }, { L"cmd_37_s", L"mantener" },
-        { L"cmd_38_s", L"soltar" }, { L"cmd_40_s", L"cerca de la pantalla en el aire" },
-        { L"cmd_41_s", L"" }, { L"cmd_42_s", L"Climax Cancel" }, { L"cmd_43_s", L"CROSS" },
-        { L"cmd_44_s", L"usar MAX" }, { L"cmd_45_s", L"MAX" },
-        { L"cmd_46_s", L"botón izquierda" }, { L"cmd_47_s", L"botón arriba" },
-        { L"cmd_48_s", L"botón derecha" }, { L"cmd_49_s", L"botón abajo" }, { L"cmd_50_s", L"uso rápido" },
-        { L"btn_key_enter", L"Enter" }, { L"btn_key_Esc", L"Esc" }, { L"btn_key_Tab", L"Tab" },
-        { L"btn_key_Del", L"Supr" }, { L"btn_key_T", L"T" }, { L"btn_key_Y", L"Y" },
-        { L"btn_key_Page_Up", L"RePág" }, { L"btn_key_Page_Down", L"AvPág" },
-        { L"btn_key_01", L"1" }, { L"btn_key_02", L"2" }, { L"btn_key_03", L"3" },
-        { L"btn_key_Z", L"Z" }, { L"btn_key_HNBM", L"H, N, B, M" },
+        { L"cmd_10_s", L"arriba", L"up" }, { L"cmd_11_s", L"arriba derecha", L"up-right" },
+        { L"cmd_12_s", L"derecha", L"right" }, { L"cmd_13_s", L"abajo derecha", L"down-right" },
+        { L"cmd_14_s", L"abajo", L"down" }, { L"cmd_15_s", L"abajo izquierda", L"down-left" },
+        { L"cmd_16_s", L"izquierda", L"left" }, { L"cmd_17_s", L"arriba izquierda", L"up-left" },
+        { L"cmd_18_s", L"HP", L"HP" }, { L"cmd_19_s", L"HK", L"HK" },
+        { L"cmd_20_s", L"LP", L"LP" }, { L"cmd_21_s", L"LK", L"LK" },
+        { L"cmd_22_s", L"EX", L"EX" }, { L"cmd_23_s", L"Super Cancel", L"Super Cancel" },
+        { L"cmd_24_s", L"Advanced Cancel", L"Advanced Cancel" },
+        { L"cmd_25_s", L"Special", L"Special" }, { L"cmd_26_s", L"m\u00e1s", L"plus" },
+        { L"cmd_27_s", L"o", L"or" }, { L"cmd_28_s", L"cerca", L"close" },
+        { L"cmd_29_s", L"en el aire", L"in the air" },
+        { L"cmd_30_s", L"cerca en el aire", L"close in the air" },
+        { L"cmd_31_s", L"tambi\u00e9n en el aire", L"also in the air" },
+        { L"cmd_32_s", L"durante izquierda", L"during left" },
+        { L"cmd_33_s", L"durante derecha", L"during right" },
+        { L"cmd_34_s", L"r\u00e1pidamente", L"rapidly" },
+        { L"cmd_35_s", L"tambi\u00e9n r\u00e1pidamente", L"also rapidly" },
+        { L"cmd_36_s", L"m\u00e1s", L"more" }, { L"cmd_37_s", L"mantener", L"hold" },
+        { L"cmd_38_s", L"soltar", L"release" },
+        { L"cmd_40_s", L"cerca de la pantalla en el aire", L"near screen in the air" },
+        { L"cmd_41_s", L"", L"" }, { L"cmd_42_s", L"Climax Cancel", L"Climax Cancel" },
+        { L"cmd_43_s", L"CROSS", L"CROSS" }, { L"cmd_44_s", L"usar MAX", L"use MAX" },
+        { L"cmd_45_s", L"MAX", L"MAX" },
+        { L"cmd_46_s", L"bot\u00f3n izquierda", L"left button" },
+        { L"cmd_47_s", L"bot\u00f3n arriba", L"up button" },
+        { L"cmd_48_s", L"bot\u00f3n derecha", L"right button" },
+        { L"cmd_49_s", L"bot\u00f3n abajo", L"down button" },
+        { L"cmd_50_s", L"uso r\u00e1pido", L"quick use" },
+        { L"btn_key_enter", L"Enter", L"Enter" }, { L"btn_key_Esc", L"Esc", L"Esc" },
+        { L"btn_key_Tab", L"Tab", L"Tab" }, { L"btn_key_Del", L"Supr", L"Del" },
+        { L"btn_key_T", L"T", L"T" }, { L"btn_key_Y", L"Y", L"Y" },
+        { L"btn_key_Page_Up", L"ReP\u00e1g", L"PgUp" },
+        { L"btn_key_Page_Down", L"AvP\u00e1g", L"PgDn" },
+        { L"btn_key_01", L"1", L"1" }, { L"btn_key_02", L"2", L"2" }, { L"btn_key_03", L"3", L"3" },
+        { L"btn_key_Z", L"Z", L"Z" }, { L"btn_key_HNBM", L"H, N, B, M", L"H, N, B, M" },
     };
+    bool es = (g_lang == LANG_ES);
     for (int i = 0; i < (int)(sizeof(tab) / sizeof(tab[0])); i++)
-        if (lstrcmpW(name, tab[i].n) == 0) return tab[i].t;
+        if (lstrcmpW(name, tab[i].n) == 0) return es ? tab[i].es : tab[i].en;
     return nullptr;
 }
 
@@ -692,7 +848,7 @@ static const wchar_t* BracketTokenName(const wchar_t* nm) {
         { L"3", L"3", L"3" }, { L"Z", L"Z", L"Z" }, { L"DEL", L"Supr", L"Del" },
         { L"PgUp", L"RePág", L"PgUp" }, { L"PgDn", L"AvPág", L"PgDn" }, { L"HNBM", L"H, N, B, M", L"H, N, B, M" },
     };
-    bool es = (g_gameLang[0] == 'e' && g_gameLang[1] == 's');
+    bool es = (g_lang == LANG_ES);
     for (int i = 0; i < (int)(sizeof(tab) / sizeof(tab[0])); i++)
         if (lstrcmpW(nm, tab[i].n) == 0) return es ? tab[i].es : tab[i].en;
     return nullptr;
@@ -782,7 +938,7 @@ static void CleanText(const wchar_t* src, wchar_t* dst, int cap) {
     while (n > 0 && dst[n - 1] == L' ') n--;
     dst[n] = 0;
     // Small locale polish: official es_MX strings use "or" as separator
-    if (g_gameLang[0] == 'e' && g_gameLang[1] == 's') {
+    if (g_lang == LANG_ES) {
         for (int i = 0; i + 4 < n; i++) {
             if (dst[i] == L' ' && dst[i + 1] == L'o' && dst[i + 2] == L'r' &&
                 (dst[i + 3] == L' ' || dst[i + 3] == 0)) dst[i + 2] = L' ';
@@ -975,14 +1131,14 @@ static void CmdBuildMoveText(int idx, bool includeSection, wchar_t* out, int cap
         lstrcatW(out, m.cmd);
     }
     wchar_t pos[64];
-    wsprintfW(pos, L" (%d de %d)", idx + 1, g_cmdMoveCount);
+    wsprintfW(pos, Tr(MSG_CMD_POS), idx + 1, g_cmdMoveCount);
     lstrcatW(out, pos);
 }
 
 static void CmdBuildOpenSpeech(wchar_t* out, int cap) {
     if (!out || cap <= 0) return;
     out[0] = 0;
-    lstrcpynW(out, L"Lista de comandos. Selecciona un personaje", cap);
+    lstrcpynW(out, Tr(MSG_CMD_OPEN), cap);
     int idx = (g_lastBattleCaharaArg == 1) ? g_battleCaharaNo[1] : g_battleCaharaNo[0];
     if (idx >= 0 && idx < g_cmdRosterCount && g_cmdRosterName[idx][0]) {
         lstrcatW(out, L". ");
@@ -1066,10 +1222,10 @@ static void CmdOnPhysicalKey(int vk) {
             g_smClosePending = false;
             g_smEvtCount = 0; g_smEvtDirty = false;
             lstrcpynW(g_smFocusKey, L"$PAUSE_COMMANDLIST", 96);
-            lstrcpynW(g_smFocusLabel, L"LISTA DE COMANDOS", 128);
+            lstrcpynW(g_smFocusLabel, Tr(MSG_CMD_LIST_TITLE), 128);
             g_smFocusValue[0] = 0;
             LeaveCriticalSection(&g_speechCs);
-            Speak(L"LISTA DE COMANDOS", true, true);
+            Speak(Tr(MSG_CMD_LIST_TITLE), true, true);
         } else {
             wchar_t name[128];
             EnterCriticalSection(&g_speechCs);
@@ -1080,7 +1236,7 @@ static void CmdOnPhysicalKey(int vk) {
             lstrcpynW(name, g_cmdCharName, 128);
             LeaveCriticalSection(&g_speechCs);
             wchar_t msg[256];
-            lstrcpynW(msg, L"Selecci\u00f3n de personaje", 256);
+            lstrcpynW(msg, Tr(MSG_CMD_SELECT_CHAR), 256);
             if (name[0]) { lstrcatW(msg, L". "); lstrcatW(msg, name); }
             Speak(msg, true, true);
         }
@@ -1093,8 +1249,8 @@ static void CmdOnPhysicalKey(int vk) {
         EnterCriticalSection(&g_speechCs);
         if (g_cmdMoveCount > 0) {
             int nc = g_cmdCursor + (vk == 0x28 ? 1 : -1);
-            if (nc < 0) lstrcpynW(msg, L"Principio de la lista.", 1600);
-            else if (nc >= g_cmdMoveCount) lstrcpynW(msg, L"Final de la lista.", 1600);
+            if (nc < 0) lstrcpynW(msg, Tr(MSG_CMD_LIST_START), 1600);
+            else if (nc >= g_cmdMoveCount) lstrcpynW(msg, Tr(MSG_CMD_LIST_END), 1600);
             else {
                 g_cmdCursor = nc;
                 CmdBuildMoveText(nc, true, msg, 1600);
@@ -1123,14 +1279,14 @@ static bool ReadBindings(int playerIdx, int out[16]) {
 
 static void VkName(int vk, wchar_t* out, int cap) {
     if (!out || cap <= 0) return;
-    if (vk <= 0) { lstrcpynW(out, L"sin asignar", cap); return; }
+    if (vk <= 0) { lstrcpynW(out, Tr(MSG_KEY_UNASSIGNED), cap); return; }
     UINT sc = MapVirtualKeyW((UINT)vk, 0);
     LONG lp = (LONG)(sc << 16);
     if ((vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == 0x90 || vk == 0x91) lp |= (1 << 24);
     wchar_t buf[64];
     int n = GetKeyNameTextW(lp, buf, 64);
     if (n > 0 && buf[0]) lstrcpynW(out, buf, cap);
-    else lstrcpynW(out, L"tecla desconocida", cap);
+    else lstrcpynW(out, Tr(MSG_KEY_UNKNOWN), cap);
 }
 
 static void OnPhysicalKeyDown(int vk);
@@ -1431,8 +1587,8 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
             g_bcNavDirty = false;
             g_bcOpenPending = false;
             wchar_t msg[512];
-            lstrcpynW(msg, L"Pulsa una tecla para asignar: ", 512);
-            lstrcatW(msg, g_bcFocusLabel[0] ? g_bcFocusLabel : L"accion");
+            lstrcpynW(msg, Tr(MSG_BC_PRESS_KEY), 512);
+            lstrcatW(msg, g_bcFocusLabel[0] ? g_bcFocusLabel : Tr(MSG_BC_ACTION));
             LeaveCriticalSection(&g_speechCs);
             Speak(msg, true, true);
             return;
@@ -1704,14 +1860,14 @@ static void OnPhysicalKeyDown(int vk) {
         VkName(vk, kn, 64);
         msg[0] = 0;
         lstrcpynW(msg, kn, 400);
-        lstrcatW(msg, L". Asignado a ");
+        lstrcatW(msg, Tr(MSG_BC_ASSIGNED));
         lstrcatW(msg, label);
         Speak(msg, true, true);
         Log("BC assign vk=0x%x -> %ls", vk, label);
     } else if (cleared) {
         wchar_t msg[400];
         msg[0] = 0;
-        lstrcpynW(msg, L"Sin asignar: ", 400);
+        lstrcpynW(msg, Tr(MSG_BC_CLEAR), 400);
         lstrcatW(msg, label);
         Speak(msg, true, true);
         Log("BC clear -> %ls", label);
@@ -2054,8 +2210,8 @@ static void HookExi(void* self, void* movie, const char* name, const void* args,
             if (g_smOpen) {
                 g_smIgnoreBlockUntil = GetTickCount() + 250;
                 g_smEvtCount = 0; g_smEvtDirty = false;
-                lstrcpynW(g_smFocusValue, v ? L"ACTIVADO" : L"DESACTIVADO", 96);
-                lstrcpynW(g_msgPending, L"Datos clave. ", 1600);
+                lstrcpynW(g_smFocusValue, v ? Tr(MSG_STATE_ON) : Tr(MSG_STATE_OFF), 96);
+                lstrcpynW(g_msgPending, Tr(MSG_KEYDATA_PREFIX), 1600);
                 lstrcatW(g_msgPending, g_smFocusValue);
                 g_msgPendingValid = true; g_msgPendingTick = GetTickCount();
             }
@@ -2098,6 +2254,7 @@ static void HookSetRet(void* self, const void* val) {
             char ls[16];
             if (ReadGfxStrValue(val, ls, sizeof(ls)) && ls[0] && ls[1] && ls[2] == '_' && ls[3] && ls[4] && !ls[5]) {
                 lstrcpynA(g_gameLang, ls, 16);
+                UpdateLangFromGameLang();
             }
         }
         if (lstrcmpA(g_lastExiName, "BattleCaharaNo") == 0) {
@@ -2153,11 +2310,11 @@ static void HookInvoke(void* self, const char* name, void* result, const void* a
             Log("VICTORY winnerField=%d p1=%d p2=%d", winnerField, p1, p2);
             wchar_t msg[128];
             if (winnerField == 1 || (winnerField != 2 && p1 == 1 && p2 != 1))
-                lstrcpynW(msg, L"Ganador: PLAYER 1", 128);
+                lstrcpynW(msg, Tr(MSG_WINNER_P1), 128);
             else if (winnerField == 2 || (p2 == 1 && p1 != 1))
-                lstrcpynW(msg, L"Ganador: PLAYER 2", 128);
+                lstrcpynW(msg, Tr(MSG_WINNER_P2), 128);
             else
-                lstrcpynW(msg, L"Empate", 128);
+                lstrcpynW(msg, Tr(MSG_DRAW), 128);
             Speak(msg, true, true);
         }
         if (lstrcmpA(n, "_root.callScreenMenuInit") == 0) {
@@ -2514,6 +2671,9 @@ static DWORD WINAPI InitThread(LPVOID) {
         { char hx[20]; Log("image base = 0x%s", Hex64(hx, g_base)); }
     }
     LoadConfig();
+    InitLanguage();
+    lstrcpynW(g_bcDeviceName, Tr(MSG_KEYBOARD), 64);
+    lstrcpynW(g_reader, Tr(MSG_UNKNOWN_READER), 64);
     Log("config: enabled=%d log=%d backend=%s braille=%d dedupe=%d debounce=%d quiet=%d burst=%d suppress=%d dialog=%d",
         g_cfg.enabled, g_cfg.logEnabled, g_cfg.backend, g_cfg.braille,
         g_cfg.dedupeMs, g_cfg.debounceMs, g_cfg.batchQuietMs, g_cfg.burstWindowMs,
@@ -2548,8 +2708,8 @@ static DWORD WINAPI InitThread(LPVOID) {
 
     Sleep(300);
     if (g_cfg.enabled) {
-        if (g_hooksAllowed) Speak(L"Mod de accesibilidad KOF 14 cargado. Prueba de lector activa.", true);
-        else Speak(L"Mod de accesibilidad KOF 14: version del juego no soportada. Hooks desactivados.", true);
+        if (g_hooksAllowed) Speak(Tr(MSG_STARTUP_BANNER), true);
+        else Speak(Tr(MSG_STARTUP_UNSUPPORTED), true);
     }
 
     DWORD startTick = GetTickCount();
@@ -2616,8 +2776,8 @@ static DWORD WINAPI InitThread(LPVOID) {
                         lstrcpynW(g_cmdLastSpokenSection, g_cmdMoves[0].section, 128);
                     }
                     wchar_t cntbuf[64];
-                    if (g_cmdMoveCount == 1) lstrcpynW(cntbuf, L"1 movimiento. ", 64);
-                    else wsprintfW(cntbuf, L"%d movimientos. ", g_cmdMoveCount);
+                    if (g_cmdMoveCount == 1) lstrcpynW(cntbuf, Tr(MSG_CMD_ONE_MOVE), 64);
+                    else wsprintfW(cntbuf, Tr(MSG_CMD_N_MOVES), g_cmdMoveCount);
                     lstrcatW(out, cntbuf);
                     g_cmdCursor = 0;
                     wchar_t ent[1400];
@@ -2628,7 +2788,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                     out[0] = 0;
                     if (g_cmdCharName[0]) { lstrcatW(out, g_cmdCharName); lstrcatW(out, L". "); }
                     if (g_cmdPageTitle[0]) lstrcatW(out, g_cmdPageTitle);
-                    else lstrcpynW(out, L"Lista de comandos", 1900);
+                    else lstrcpynW(out, Tr(MSG_CMD_LIST_FALLBACK), 1900);
                     doSpeak = true;
                 }
             }
@@ -2650,9 +2810,9 @@ static DWORD WINAPI InitThread(LPVOID) {
                 lstrcpynW(out, g_dialogQuestion, 1900);
                 if (g_dialogBody[0]) { lstrcatW(out, L". "); lstrcatW(out, g_dialogBody); }
                 if (g_dialogOptCount > 0) {
-                    lstrcatW(out, L". Opciones: ");
+                    lstrcatW(out, Tr(MSG_DIALOG_OPTIONS));
                     for (int i = 0; i < g_dialogOptCount; i++) { if (i) lstrcatW(out, L", "); lstrcatW(out, g_dialogOptLabel[i]); }
-                    if (g_dialogFocusLabel[0]) { lstrcatW(out, L". En foco: "); lstrcatW(out, g_dialogFocusLabel); }
+                    if (g_dialogFocusLabel[0]) { lstrcatW(out, Tr(MSG_DIALOG_FOCUS)); lstrcatW(out, g_dialogFocusLabel); }
                 }
                 doSpeak = true;
                 g_dialogCollect = false;
@@ -2694,7 +2854,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                     if (g_smPageText[0]) { if (sOut[0]) lstrcatW(sOut, L". "); lstrcatW(sOut, g_smPageText); }
                     if (g_smFocusLabel[0]) { if (sOut[0]) lstrcatW(sOut, L". "); lstrcatW(sOut, g_smFocusLabel); }
                     if (g_smFocusValue[0]) { lstrcatW(sOut, L". "); lstrcatW(sOut, g_smFocusValue); }
-                    if (g_smAwaitOpen && !sOut[0]) lstrcpynW(sOut, L"Menú", 1900);
+                    if (g_smAwaitOpen && !sOut[0]) lstrcpynW(sOut, Tr(MSG_MENU_FALLBACK), 1900);
                     g_smAwaitOpen = false; g_smPageChange = false;
                 } else if (n > 0) {
                     if (n == 1) {
@@ -2782,10 +2942,10 @@ static DWORD WINAPI InitThread(LPVOID) {
                 out[0] = 0;
                 lstrcpynW(out, g_bcDeviceName, 1900);
                 lstrcatW(out, L". ");
-                lstrcatW(out, g_bcActionLabelValid[idx] && g_bcActionLabel[idx][0] ? g_bcActionLabel[idx] : L"accion");
+                lstrcatW(out, g_bcActionLabelValid[idx] && g_bcActionLabel[idx][0] ? g_bcActionLabel[idx] : Tr(MSG_BC_ACTION));
                 if (idx >= 0 && idx < 16) {
                     VkName(vk, kn, 64);
-                    lstrcatW(out, L". Tecla: ");
+                    lstrcatW(out, Tr(MSG_BC_KEY));
                     lstrcatW(out, kn);
                 }
                 doSpeak = true;
@@ -2802,7 +2962,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                     wchar_t kn[64]; int b[16]; int vk = -1;
                     if (ReadBindings(g_bcPlayer, b)) vk = b[g_bcFocusIdx];
                     VkName(vk, kn, 64);
-                    lstrcatW(out, L". Tecla: ");
+                    lstrcatW(out, Tr(MSG_BC_KEY));
                     lstrcatW(out, kn);
                 }
                 doSpeak = true;
@@ -2835,9 +2995,9 @@ static DWORD WINAPI InitThread(LPVOID) {
         bool kStatus = (g_cfg.statusVk && (GetAsyncKeyState(g_cfg.statusVk) & 0x8000) != 0);
         if (kStatus && !hkStatus) {
             wchar_t msg[320];
-            if (g_muted) wsprintfW(msg, L"Mod de accesibilidad K O F 14 activo. Lector: %s. Voz silenciada.", g_reader);
-            else         wsprintfW(msg, L"Mod de accesibilidad K O F 14 activo. Lector: %s.", g_reader);
-            if (!g_versionOk) lstrcatW(msg, L" Version del juego no soportada: hooks desactivados.");
+            if (g_muted) wsprintfW(msg, Tr(MSG_STATUS_MUTED), g_reader);
+            else         wsprintfW(msg, Tr(MSG_STATUS_BASE), g_reader);
+            if (!g_versionOk) lstrcatW(msg, Tr(MSG_STATUS_UNSUPPORTED));
             Speak(msg, true);
         }
         hkStatus = kStatus;
@@ -2855,7 +3015,7 @@ static DWORD WINAPI InitThread(LPVOID) {
         if (kMute && !hkMute) {
             g_muted = g_muted ? 0 : 1;
             Log("hotkey mute: muted=%ld", g_muted);
-            if (!g_muted) Speak(L"Voz activada.", true);
+            if (!g_muted) Speak(Tr(MSG_VOICE_ON), true);
         }
         hkMute = kMute;
 
