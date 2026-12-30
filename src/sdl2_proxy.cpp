@@ -402,6 +402,9 @@ enum MsgId {
     MSG_CTRL_CPU_CPU,
     MSG_CTRL_CPU_P2,
     MSG_RESULT_MENU_NAME,
+    MSG_CONTINUE_ASK,
+    MSG_CONTINUE_TIME,
+    MSG_CONTINUE_TIMEOUT,
     MSG_COUNT
 };
 static const wchar_t* const kMsgEs[MSG_COUNT] = {
@@ -449,6 +452,9 @@ static const wchar_t* const kMsgEs[MSG_COUNT] = {
     L"CPU contra CPU",
     L"CPU contra Jugador 2",
     L"Men\u00fa de resultado",
+    L"\u00bfDeseas continuar? ",
+    L". Cuenta atr\u00e1s: %d segundos.",
+    L"Se acab\u00f3 el tiempo.",
 };
 static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L"KOF 14 accessibility mod loaded. Screen reader test.",
@@ -495,6 +501,9 @@ static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L"CPU vs CPU",
     L"CPU vs Player 2",
     L"Result menu",
+    L"Do you want to continue? ",
+    L". Countdown: %d seconds.",
+    L"Time's up.",
 };
 
 static const wchar_t* Tr(MsgId id) {
@@ -767,6 +776,48 @@ static void HandicapReset() {
     g_handicapEvtCount = 0;
     g_handicapEvtTick = 0;
     g_handicapEvtDirty = false;
+}
+
+// Story result score rows ($RESULT_STORY_SCORE_*, values read from game result struct / rank EXI)
+struct ResultScoreRow { wchar_t key[64]; wchar_t text[128]; };
+static ResultScoreRow g_resScoreRows[12];
+static int     g_resScoreCount = 0;
+static DWORD   g_resScoreTick = 0;
+static bool    g_resScoreDirty = false;
+static bool    g_resScoreAnnounced = false;
+static wchar_t g_resultUnit[32] = { 0 };
+static wchar_t g_resultRank[32] = { 0 };
+static int     g_lastGameParamId = -1;
+
+static void ResultScoreReset() {
+    g_resScoreCount = 0;
+    g_resScoreTick = 0;
+    g_resScoreDirty = false;
+    g_resScoreAnnounced = false;
+    g_resultUnit[0] = 0;
+    g_resultRank[0] = 0;
+    g_lastGameParamId = -1;
+}
+
+// Story continue countdown (09_Continue overlay, SetContinueCount + info_text)
+static bool    g_continueActive = false;
+static bool    g_continuePromptPending = false;
+static bool    g_continuePromptSpoken = false;
+static wchar_t g_continueInstr[128] = { 0 };
+static DWORD   g_continueTick = 0;
+static int     g_continueRemaining = 0;
+static int     g_continueSay = -1;
+static DWORD   g_continueSayTick = 0;
+
+static void ContinueReset() {
+    g_continueActive = false;
+    g_continuePromptPending = false;
+    g_continuePromptSpoken = false;
+    g_continueInstr[0] = 0;
+    g_continueTick = 0;
+    g_continueRemaining = 0;
+    g_continueSay = -1;
+    g_continueSayTick = 0;
 }
 
 // ScreenMenu (pause / tutorial / training screen menu) tracking
@@ -1582,6 +1633,37 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
         g_ctrlPending = false;
     }
 
+    // --- Story continue prompt ---
+    if (lstrcmpA(inst, "info_text") == 0 && KeyStarts(keyCopy, L"$BATTLE_PRESSOPTION")) {
+        if (g_continueActive) {
+            lstrcpynW(g_continueInstr, clean, 128);
+            g_continuePromptPending = true;
+            g_continueTick = now;
+        }
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+
+    // --- Story result score rows ---
+    if (g_curScreenId == 14) {
+        if (isTitleMain && KeyStarts(keyCopy, L"$RESULT_STORY_SCORE_")) {
+            if (g_resScoreCount < 12) {
+                ResultScoreRow& r = g_resScoreRows[g_resScoreCount++];
+                lstrcpynW(r.key, keyCopy, 64);
+                lstrcpynW(r.text, clean, 128);
+                g_resScoreTick = now;
+                g_resScoreDirty = true;
+            }
+            LeaveCriticalSection(&g_speechCs);
+            return;
+        }
+        if (lstrcmpA(inst, "unit") == 0 && KeyContains(keyCopy, L"$RESULT_COMMON_SCORE_")) {
+            if (KeyContains(keyCopy, L"SCORE_PT")) lstrcpynW(g_resultUnit, clean, 32);
+            LeaveCriticalSection(&g_speechCs);
+            return;
+        }
+    }
+
     // --- Result transition menu (Rematch / Order / Member / Main menu / Replay) ---
     if ((g_resMenuActive || g_curScreenId == 14) && isDescField && IsResultMenuKey(keyCopy)) {
         if (!g_resMenuActive) { ResMenuReset(); g_resMenuActive = true; }
@@ -1700,10 +1782,8 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
             return;
         }
         if (isNameText && (KeyStarts(keyCopy, L"NAME_") || KeyStarts(keyCopy, L"FULLNAME_"))) {
-            bool dup = false;
-            for (int i = 0; i < g_orderNameCount; i++)
-                if (lstrcmpW(g_orderNames[i], clean) == 0) { dup = true; break; }
-            if (!dup && g_orderNameCount < 8) lstrcpynW(g_orderNames[g_orderNameCount++], clean, 128);
+            // Both teams can share characters (e.g. mirror teams), so duplicates are valid.
+            if (g_orderNameCount < 8) lstrcpynW(g_orderNames[g_orderNameCount++], clean, 128);
             g_orderPending = true; g_orderTick = now;
             LeaveCriticalSection(&g_speechCs);
             return;
@@ -2659,6 +2739,12 @@ static void HookExi(void* self, void* movie, const char* name, const void* args,
     char n[192];
     if (!SafeReadStr(name, n, sizeof(n))) n[0] = 0;
     lstrcpynA(g_lastExiName, n, 160);
+    if (lstrcmpA(n, "GetGameParam") == 0 && args && nargs >= 1) {
+        int id = -1;
+        if (ReadGfxIntArg(args, 0, &id)) g_lastGameParamId = id;
+    } else {
+        g_lastGameParamId = -1;
+    }
     {
         static char lastExiLog[128] = { 0 };
         static DWORD lastExiLogTick = 0;
@@ -2756,6 +2842,24 @@ static void HookExi(void* self, void* movie, const char* name, const void* args,
             if (s) SafeReadStr((const char*)s, snd, sizeof(snd));
         }
         if (snd[0]) {
+            if (strstr(snd, "\xE3\x82\xB3\xE3\x83\xB3\xE3\x83\x86\xE3\x82\xA3\xE3\x83\x8B\xE3\x83\xA5\xE3\x83\xBC\xE3\x82\xAB\xE3\x82\xA6\xE3\x83\xB3\xE3\x83\x88\xE9\x9F\xB3")) {
+                EnterCriticalSection(&g_speechCs);
+                if (g_continueActive) {
+                    if (g_continueRemaining > 1) g_continueRemaining--;
+                    g_continueSay = g_continueRemaining;
+                    g_continueSayTick = GetTickCount();
+                }
+                LeaveCriticalSection(&g_speechCs);
+            } else if (strstr(snd, "GAMEOVER")) {
+                EnterCriticalSection(&g_speechCs);
+                if (g_continueActive) {
+                    g_continueActive = false;
+                    g_continuePromptPending = false;
+                    g_continueSay = -2; // timeout
+                    g_continueSayTick = GetTickCount();
+                }
+                LeaveCriticalSection(&g_speechCs);
+            }
             const char* alertNo = "\xE3\x82\xA2\xE3\x83\xA9\xE3\x83\xBC\xE3\x83\x88" "No";
             const char* alertCancel = "\xE3\x82\xA2\xE3\x83\xA9\xE3\x83\xBC\xE3\x83\x88" "Cancel";
             if (strstr(snd, alertNo) || strstr(snd, alertCancel)) {
@@ -2779,10 +2883,19 @@ static void HookSetRet(void* self, const void* val) {
             h[0], h[1], h[2], h[3], h[4], h[5]);
         LogGfxValue("RET", 0, (const uint8_t*)val);
         if (lstrcmpA(g_lastExiName, "GetGameParam") == 0) {
-            char ls[16];
-            if (ReadGfxStrValue(val, ls, sizeof(ls)) && ls[0] && ls[1] && ls[2] == '_' && ls[3] && ls[4] && !ls[5]) {
-                lstrcpynA(g_gameLang, ls, 16);
-                UpdateLangFromGameLang();
+            char ls[64];
+            if (ReadGfxStrValue(val, ls, sizeof(ls))) {
+                if (g_lastGameParamId == 0x19 && ls[0]) {
+                    EnterCriticalSection(&g_speechCs);
+                    int wn = MultiByteToWideChar(CP_UTF8, 0, ls, -1, g_resultRank, 32);
+                    if (wn <= 0) g_resultRank[0] = 0;
+                    g_resultRank[31] = 0;
+                    LeaveCriticalSection(&g_speechCs);
+                }
+                if (ls[0] && ls[1] && ls[2] == '_' && ls[3] && ls[4] && !ls[5]) {
+                    lstrcpynA(g_gameLang, ls, 16);
+                    UpdateLangFromGameLang();
+                }
             }
         }
         if (lstrcmpA(g_lastExiName, "BattleCaharaNo") == 0) {
@@ -2844,6 +2957,15 @@ static void HookInvoke(void* self, const char* name, void* result, const void* a
             else
                 lstrcpynW(msg, Tr(MSG_DRAW), 128);
             Speak(msg, true, true);
+        }
+        if (lstrcmpA(n, "_root.SetContinueCount") == 0) {
+            EnterCriticalSection(&g_speechCs);
+            ContinueReset();
+            g_continueActive = true;
+            g_continuePromptPending = true;
+            g_continueTick = GetTickCount();
+            g_continueRemaining = 10;
+            LeaveCriticalSection(&g_speechCs);
         }
         if (lstrcmpA(n, "_root.SetTransitionMenu") == 0) {
             EnterCriticalSection(&g_speechCs);
@@ -3083,6 +3205,8 @@ static void OnScreenChanged(int screenId, DWORD now) {
     CtrlSelReset();
     ResMenuReset();
     HandicapReset();
+    ResultScoreReset();
+    ContinueReset();
     // Dialogs belong to the screen that opened them.
     g_dialogActive = false; g_dialogCollect = false; g_dialogOpenPending = false;
     g_dialogOptCount = 0; g_dialogNavCount = 0;
@@ -3312,6 +3436,7 @@ static DWORD WINAPI InitThread(LPVOID) {
         {
             wchar_t out[2048];
             bool doSpeak = false;
+            bool speakNonInterrupt = false;
             out[0] = 0;
             EnterCriticalSection(&g_speechCs);
             if (g_smClosePending && (now - g_smCloseTick) >= 150) SmClose();
@@ -3471,6 +3596,83 @@ static DWORD WINAPI InitThread(LPVOID) {
                     lstrcpynW(out, g_dialogFocusLabel[0] ? g_dialogFocusLabel : newKey, 1900);
                     doSpeak = true;
                 }
+            }
+            // Story continue countdown prompt and countdown numbers
+            if (!doSpeak && g_continuePromptPending && g_continueActive &&
+                (now - g_continueTick) >= 180) {
+                wchar_t sOut[512];
+                sOut[0] = 0;
+                lstrcpynW(sOut, Tr(MSG_CONTINUE_ASK), 512);
+                if (g_continueInstr[0]) lstrcatW(sOut, g_continueInstr);
+                wchar_t tail[128];
+                wsprintfW(tail, Tr(MSG_CONTINUE_TIME), g_continueRemaining);
+                lstrcatW(sOut, tail);
+                lstrcpynW(out, sOut, 1900);
+                doSpeak = true;
+                g_continuePromptPending = false;
+                g_continuePromptSpoken = true;
+            }
+            if (!doSpeak && g_continueSay != -1 &&
+                (now - g_continueSayTick) >= 80) {
+                if (g_continueSay == -2) {
+                    lstrcpynW(out, Tr(MSG_CONTINUE_TIMEOUT), 1900);
+                } else if (g_continueSay > 0) {
+                    wsprintfW(out, L"%d", g_continueSay);
+                }
+                g_continueSay = -1;
+                if (out[0]) doSpeak = true;
+            }
+            // Story result score summary: labels + values from result struct / rank
+            if (!doSpeak && g_curScreenId == 14 && g_resScoreDirty && !g_resScoreAnnounced &&
+                (now - g_resScoreTick) >= (DWORD)g_cfg.debounceMs) {
+                uintptr_t st = 0;
+                int battle = 0, life = 0, timeA = 0, perfect = 0, beat = 0, noCont = 0, cpuB = 0;
+                if (SafeMem((const void*)(g_base + 0xa9b660), &st, sizeof(st)) && st) {
+                    SafeMem((const void*)(st + 0x3c7a0), &battle, 4);
+                    SafeMem((const void*)(st + 0x3c788), &life, 4);
+                    SafeMem((const void*)(st + 0x3c78c), &timeA, 4);
+                    SafeMem((const void*)(st + 0x3c790), &perfect, 4);
+                    SafeMem((const void*)(st + 0x3c794), &beat, 4);
+                    SafeMem((const void*)(st + 0x3c79c), &noCont, 4);
+                    SafeMem((const void*)(st + 0x3c798), &cpuB, 4);
+                }
+                int total = life + timeA + perfect + beat + noCont + battle + cpuB;
+                wchar_t sOut[2048];
+                sOut[0] = 0;
+                for (int i = 0; i < g_resScoreCount; i++) {
+                    const wchar_t* key = g_resScoreRows[i].key;
+                    const wchar_t* label = g_resScoreRows[i].text;
+                    wchar_t val[96];
+                    val[0] = 0;
+                    if (KeyIs(key, L"$RESULT_STORY_SCORE_BATTLE")) wsprintfW(val, L"%d", battle);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_LIFE")) wsprintfW(val, L"%d", life);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_TIME")) wsprintfW(val, L"%d", timeA);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_PERFECT")) wsprintfW(val, L"%d", perfect);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_BEAT")) wsprintfW(val, L"%d", beat);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_CONTINUE")) wsprintfW(val, L"%d", noCont);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_CPULEVEL")) wsprintfW(val, L"%d", cpuB);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_TOTAL")) wsprintfW(val, L"%d", total);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_RANK")) lstrcpynW(val, g_resultRank, 96);
+                    OrderAppendSep(sOut);
+                    lstrcatW(sOut, label);
+                    if (val[0]) {
+                        if (!KeyIs(key, L"$RESULT_STORY_SCORE_RANK")) {
+                            lstrcatW(sOut, L": ");
+                            lstrcatW(sOut, val);
+                            if (g_resultUnit[0]) { lstrcatW(sOut, L" "); lstrcatW(sOut, g_resultUnit); }
+                        } else {
+                            lstrcatW(sOut, L": ");
+                            lstrcatW(sOut, val);
+                        }
+                    }
+                }
+                if (sOut[0]) {
+                    lstrcpynW(out, sOut, 1900);
+                    doSpeak = true;
+                    speakNonInterrupt = true;
+                }
+                g_resScoreDirty = false;
+                g_resScoreAnnounced = true;
             }
             // Versus controller select: title + current player/CPU assignment
             if (!doSpeak && g_ctrlSelActive && g_ctrlPending &&
@@ -3736,7 +3938,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                 doSpeak = true;
             }
             LeaveCriticalSection(&g_speechCs);
-            if (doSpeak) Speak(out, true, true);
+            if (doSpeak) Speak(out, !speakNonInterrupt, true);
         }
 
         if (now >= nextScan && scans < 20) {
