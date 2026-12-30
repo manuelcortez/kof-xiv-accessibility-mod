@@ -1894,18 +1894,23 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
             }
         }
         if (isNameKey) {
-            lstrcpynW(g_curLabel, clean, 512);
-            lstrcpynW(g_curLabelKey, keyCopy, 128);
-            g_curValue[0] = 0; g_curHasValue = false;
-            g_curDesc[0] = 0; g_curHasDesc = false;
-            g_lastLabelKind = 1;
-            g_lastLabelTick = now;
-            if (g_batchMode) {
-                if (g_suppressUntil < now + (DWORD)g_cfg.batchSuppressMs) g_suppressUntil = now + (DWORD)g_cfg.batchSuppressMs;
-                g_lastBatchEventTick = now;
-            } else {
-                g_dirty = true;
-                g_dirtyTick = now;
+            // Selecting a member (especially the last/third one) re-emits the same FULLNAME_*
+            // after color confirmation. Do not announce the same focused character twice.
+            bool sameName = (lstrcmpW(g_curLabelKey, keyCopy) == 0 && lstrcmpW(g_curLabel, clean) == 0);
+            if (!sameName) {
+                lstrcpynW(g_curLabel, clean, 512);
+                lstrcpynW(g_curLabelKey, keyCopy, 128);
+                g_curValue[0] = 0; g_curHasValue = false;
+                g_curDesc[0] = 0; g_curHasDesc = false;
+                g_lastLabelKind = 1;
+                g_lastLabelTick = now;
+                if (g_batchMode) {
+                    if (g_suppressUntil < now + (DWORD)g_cfg.batchSuppressMs) g_suppressUntil = now + (DWORD)g_cfg.batchSuppressMs;
+                    g_lastBatchEventTick = now;
+                } else {
+                    g_dirty = true;
+                    g_dirtyTick = now;
+                }
             }
         } else if (g_lastLabelKind == 1 && (now - g_lastLabelTick) < 800) {
             lstrcpynW(g_curDesc, clean, 1024);
