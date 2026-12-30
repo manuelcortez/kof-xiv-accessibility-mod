@@ -72,8 +72,8 @@ static void OptPrependTab(wchar_t* out, int cap, DWORD now) {
     if ((now - g_optTabTick) > 1500) { g_optTabPending = false; return; }
     wchar_t tmp[2048];
     lstrcpynW(tmp, g_optTabName, 512);
-    lstrcatW(tmp, L". ");
-    lstrcatW(tmp, out);
+    WCat(tmp, L". ");
+    WCat(tmp, out);
     lstrcpynW(out, tmp, cap);
     g_optTabPending = false;
 }
@@ -126,11 +126,11 @@ static void OrderReset() {
     g_orderChosen[0] = g_orderChosen[1] = g_orderChosen[2] = -1;
 }
 
-static void OrderAppendSep(wchar_t* out) {
-    if (!out[0]) return;
+static void OrderAppendSep(wchar_t* out, int cap) {
+    if (!out || !out[0]) return;
     wchar_t last = out[lstrlenW(out) - 1];
-    if (last == L'.' || last == L'!' || last == L'?' || last == L':') lstrcatW(out, L" ");
-    else lstrcatW(out, L". ");
+    if (last == L'.' || last == L'!' || last == L'?' || last == L':') WCatN(out, cap, L" ");
+    else WCatN(out, cap, L". ");
 }
 
 static void BuildOrderSpeech(wchar_t* out, int cap) {
@@ -138,34 +138,34 @@ static void BuildOrderSpeech(wchar_t* out, int cap) {
     out[0] = 0;
     if (g_orderTitle[0]) lstrcpynW(out, g_orderTitle, cap);
     if (g_orderMsg[0]) {
-        OrderAppendSep(out);
-        lstrcatW(out, g_orderMsg);
+        OrderAppendSep(out, cap);
+        WCatN(out, cap, g_orderMsg);
     }
     int half = g_orderNameCount;
     if (g_orderNameCount >= 2 && (g_orderNameCount % 2) == 0) half = g_orderNameCount / 2;
     if (half > 0) {
-        OrderAppendSep(out);
+        OrderAppendSep(out, cap);
         if (half == 3) {
             wchar_t p[1024];
             p[0] = 0;
-            wsprintfW(p, Tr(MSG_ORDER_PROMPT), g_orderNames[2], g_orderNames[1], g_orderNames[0]);
-            lstrcatW(out, p);
+            WFormat(p, Tr(MSG_ORDER_PROMPT), g_orderNames[2], g_orderNames[1], g_orderNames[0]);
+            WCatN(out, cap, p);
         } else {
-            lstrcatW(out, Tr(MSG_ORDER_MYTEAM));
-            lstrcatW(out, L": ");
+            WCatN(out, cap, Tr(MSG_ORDER_MYTEAM));
+            WCatN(out, cap, L": ");
             for (int i = 0; i < half; i++) {
-                if (i) lstrcatW(out, L", ");
-                lstrcatW(out, g_orderNames[i]);
+                if (i) WCatN(out, cap, L", ");
+                WCatN(out, cap, g_orderNames[i]);
             }
         }
     }
     if (g_orderNameCount > half) {
-        OrderAppendSep(out);
-        lstrcatW(out, Tr(MSG_ORDER_RIVALS));
-        lstrcatW(out, L": ");
+        OrderAppendSep(out, cap);
+        WCatN(out, cap, Tr(MSG_ORDER_RIVALS));
+        WCatN(out, cap, L": ");
         for (int i = half; i < g_orderNameCount; i++) {
-            if (i > half) lstrcatW(out, L", ");
-            lstrcatW(out, g_orderNames[i]);
+            if (i > half) WCatN(out, cap, L", ");
+            WCatN(out, cap, g_orderNames[i]);
         }
     }
 }
@@ -604,18 +604,18 @@ static void CmdBuildMoveText(int idx, bool includeSection, wchar_t* out, int cap
     if (includeSection && m.section[0] && lstrcmpW(m.section, g_cmdLastSpokenSection) != 0 &&
         lstrcmpW(m.section, g_cmdPageTitle) != 0) {
         lstrcpynW(out, m.section, cap);
-        lstrcatW(out, L". ");
+        WCatN(out, cap, L". ");
         lstrcpynW(g_cmdLastSpokenSection, m.section, 128);
     }
     int n = lstrlenW(out);
     lstrcpynW(out + n, m.name, cap - n);
     if (m.cmd[0]) {
-        lstrcatW(out, L". ");
-        lstrcatW(out, m.cmd);
+        WCatN(out, cap, L". ");
+        WCatN(out, cap, m.cmd);
     }
     wchar_t pos[64];
-    wsprintfW(pos, Tr(MSG_CMD_POS), idx + 1, g_cmdMoveCount);
-    lstrcatW(out, pos);
+    WFormat(pos, Tr(MSG_CMD_POS), idx + 1, g_cmdMoveCount);
+    WCatN(out, cap, pos);
 }
 
 static void CmdBuildOpenSpeech(wchar_t* out, int cap) {
@@ -624,8 +624,8 @@ static void CmdBuildOpenSpeech(wchar_t* out, int cap) {
     lstrcpynW(out, Tr(MSG_CMD_OPEN), cap);
     int idx = (g_lastBattleCaharaArg == 1) ? g_battleCaharaNo[1] : g_battleCaharaNo[0];
     if (idx >= 0 && idx < g_cmdRosterCount && g_cmdRosterName[idx][0]) {
-        lstrcatW(out, L". ");
-        lstrcatW(out, g_cmdRosterName[idx]);
+        WCatN(out, cap, L". ");
+        WCatN(out, cap, g_cmdRosterName[idx]);
     }
 }
 
@@ -681,7 +681,7 @@ static void CmdFeed(const char* inst, const wchar_t* key, const wchar_t* clean, 
         if (g_cmdLevel == 0) g_cmdLevel = 1;
         if (g_cmdPendingMove >= 0 && g_cmdPendingMove < g_cmdMoveCount) {
             CmdMove& m = g_cmdMoves[g_cmdPendingMove];
-            if (m.cmd[0]) { lstrcatW(m.cmd, L" "); lstrcatW(m.cmd, clean); }
+            if (m.cmd[0]) { WCat(m.cmd, L" "); WCat(m.cmd, clean); }
             else lstrcpynW(m.cmd, clean, 384);
             g_cmdPendingMove = -1;
         }
@@ -720,7 +720,7 @@ static void CmdOnPhysicalKey(int vk) {
             LeaveCriticalSection(&g_speechCs);
             wchar_t msg[256];
             lstrcpynW(msg, Tr(MSG_CMD_SELECT_CHAR), 256);
-            if (name[0]) { lstrcatW(msg, L". "); lstrcatW(msg, name); }
+            if (name[0]) { WCat(msg, L". "); WCat(msg, name); }
             Speak(msg, true, true);
         }
         return;
@@ -1071,7 +1071,7 @@ void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* rawResult)
             if (g_msgPendingValid && (now - g_msgPendingTick) < 120 && g_msgPending[0]) {
                 int curLen = lstrlenW(g_msgPending);
                 if (curLen < 1300) {
-                    lstrcatW(g_msgPending, L". ");
+                    WCat(g_msgPending, L". ");
                     int pos2 = lstrlenW(g_msgPending);
                     lstrcpynW(g_msgPending + pos2, clean, 1600 - pos2);
                 }
@@ -1079,8 +1079,8 @@ void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* rawResult)
                 g_msgPending[0] = 0;
                 if (g_speakerName[0] && (now - g_speakerTick) < 700) {
                     lstrcpynW(g_msgPending, g_speakerName, 1600);
-                    lstrcatW(g_msgPending, L". ");
-                    lstrcatW(g_msgPending, clean);
+                    WCat(g_msgPending, L". ");
+                    WCat(g_msgPending, clean);
                     g_speakerName[0] = 0;
                 } else {
                     lstrcpynW(g_msgPending, clean, 1600);
@@ -1331,7 +1331,7 @@ void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* rawResult)
             g_bcOpenPending = false;
             wchar_t msg[512];
             lstrcpynW(msg, Tr(MSG_BC_PRESS_KEY), 512);
-            lstrcatW(msg, g_bcFocusLabel[0] ? g_bcFocusLabel : Tr(MSG_BC_ACTION));
+            WCat(msg, g_bcFocusLabel[0] ? g_bcFocusLabel : Tr(MSG_BC_ACTION));
             LeaveCriticalSection(&g_speechCs);
             Speak(msg, true, true);
             return;
@@ -1578,15 +1578,15 @@ void OnPhysicalKeyDown(int vk) {
         VkName(vk, kn, 64);
         msg[0] = 0;
         lstrcpynW(msg, kn, 400);
-        lstrcatW(msg, Tr(MSG_BC_ASSIGNED));
-        lstrcatW(msg, label);
+        WCat(msg, Tr(MSG_BC_ASSIGNED));
+        WCat(msg, label);
         Speak(msg, true, true);
         Log("BC assign vk=0x%x -> %ls", vk, label);
     } else if (cleared) {
         wchar_t msg[400];
         msg[0] = 0;
         lstrcpynW(msg, Tr(MSG_BC_CLEAR), 400);
-        lstrcatW(msg, label);
+        WCat(msg, label);
         Speak(msg, true, true);
         Log("BC clear -> %ls", label);
     }
@@ -1679,33 +1679,33 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 bool clothesChanged = g_clothesValue[0] && lstrcmpW(g_clothesValue, g_clothesLast) != 0;
                 if (!g_customAnnounced) {
                     if (g_colorTitle[0] || g_colorValue[0]) {
-                        if (g_colorTitle[0]) lstrcatW(sOut, g_colorTitle);
+                        if (g_colorTitle[0]) WCat(sOut, g_colorTitle);
                         if (g_colorValue[0]) {
-                            if (sOut[0]) lstrcatW(sOut, L". ");
-                            lstrcatW(sOut, Tr(MSG_COLOR_LABEL));
-                            lstrcatW(sOut, g_colorValue);
+                            if (sOut[0]) WCat(sOut, L". ");
+                            WCat(sOut, Tr(MSG_COLOR_LABEL));
+                            WCat(sOut, g_colorValue);
                         }
                     }
                     if (g_clothesTitle[0] || g_clothesValue[0]) {
-                        if (sOut[0]) lstrcatW(sOut, L". ");
-                        if (g_clothesTitle[0]) lstrcatW(sOut, g_clothesTitle);
+                        if (sOut[0]) WCat(sOut, L". ");
+                        if (g_clothesTitle[0]) WCat(sOut, g_clothesTitle);
                         if (g_clothesValue[0]) {
-                            if (g_clothesTitle[0]) lstrcatW(sOut, L". ");
-                            lstrcatW(sOut, g_clothesValue);
+                            if (g_clothesTitle[0]) WCat(sOut, L". ");
+                            WCat(sOut, g_clothesValue);
                         }
                     }
                 } else {
                     if (colorChanged) {
-                        lstrcatW(sOut, Tr(MSG_COLOR_LABEL));
-                        lstrcatW(sOut, g_colorValue);
+                        WCat(sOut, Tr(MSG_COLOR_LABEL));
+                        WCat(sOut, g_colorValue);
                     }
                     if (clothesChanged) {
-                        if (sOut[0]) lstrcatW(sOut, L". ");
+                        if (sOut[0]) WCat(sOut, L". ");
                         if (g_clothesTitle[0]) {
-                            lstrcatW(sOut, g_clothesTitle);
-                            lstrcatW(sOut, L". ");
+                            WCat(sOut, g_clothesTitle);
+                            WCat(sOut, L". ");
                         }
-                        lstrcatW(sOut, g_clothesValue);
+                        WCat(sOut, g_clothesValue);
                     }
                 }
                 if (sOut[0]) {
@@ -1748,27 +1748,27 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 g_cmdPagePending = false;
                 if (g_cmdLevel == 1 && g_cmdMoveCount > 0) {
                     out[0] = 0;
-                    if (g_cmdCharName[0]) { lstrcatW(out, g_cmdCharName); lstrcatW(out, L". "); }
+                    if (g_cmdCharName[0]) { WCatN(out, outCap, g_cmdCharName); WCatN(out, outCap, L". "); }
                     if (g_cmdPageTitle[0]) {
-                        lstrcatW(out, g_cmdPageTitle); lstrcatW(out, L". ");
+                        WCatN(out, outCap, g_cmdPageTitle); WCatN(out, outCap, L". ");
                         g_cmdLastSpokenSection[0] = 0;
                     } else if (g_cmdMoves[0].section[0]) {
-                        lstrcatW(out, g_cmdMoves[0].section); lstrcatW(out, L". ");
+                        WCatN(out, outCap, g_cmdMoves[0].section); WCatN(out, outCap, L". ");
                         lstrcpynW(g_cmdLastSpokenSection, g_cmdMoves[0].section, 128);
                     }
                     wchar_t cntbuf[64];
                     if (g_cmdMoveCount == 1) lstrcpynW(cntbuf, Tr(MSG_CMD_ONE_MOVE), 64);
-                    else wsprintfW(cntbuf, Tr(MSG_CMD_N_MOVES), g_cmdMoveCount);
-                    lstrcatW(out, cntbuf);
+                    else WFormat(cntbuf, Tr(MSG_CMD_N_MOVES), g_cmdMoveCount);
+                    WCatN(out, outCap, cntbuf);
                     g_cmdCursor = 0;
                     wchar_t ent[1400];
                     CmdBuildMoveText(0, true, ent, 1400);
-                    lstrcatW(out, ent);
+                    WCatN(out, outCap, ent);
                     doSpeak = true;
                 } else if (g_cmdLevel == 1) {
                     out[0] = 0;
-                    if (g_cmdCharName[0]) { lstrcatW(out, g_cmdCharName); lstrcatW(out, L". "); }
-                    if (g_cmdPageTitle[0]) lstrcatW(out, g_cmdPageTitle);
+                    if (g_cmdCharName[0]) { WCatN(out, outCap, g_cmdCharName); WCatN(out, outCap, L". "); }
+                    if (g_cmdPageTitle[0]) WCatN(out, outCap, g_cmdPageTitle);
                     else lstrcpynW(out, Tr(MSG_CMD_LIST_FALLBACK), 1900);
                     doSpeak = true;
                 }
@@ -1789,11 +1789,11 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 }
                 out[0] = 0;
                 lstrcpynW(out, g_dialogQuestion, 1900);
-                if (g_dialogBody[0]) { lstrcatW(out, L". "); lstrcatW(out, g_dialogBody); }
+                if (g_dialogBody[0]) { WCatN(out, outCap, L". "); WCatN(out, outCap, g_dialogBody); }
                 if (g_dialogOptCount > 0) {
-                    lstrcatW(out, Tr(MSG_DIALOG_OPTIONS));
-                    for (int i = 0; i < g_dialogOptCount; i++) { if (i) lstrcatW(out, L", "); lstrcatW(out, g_dialogOptLabel[i]); }
-                    if (g_dialogFocusLabel[0]) { lstrcatW(out, Tr(MSG_DIALOG_FOCUS)); lstrcatW(out, g_dialogFocusLabel); }
+                    WCatN(out, outCap, Tr(MSG_DIALOG_OPTIONS));
+                    for (int i = 0; i < g_dialogOptCount; i++) { if (i) WCatN(out, outCap, L", "); WCatN(out, outCap, g_dialogOptLabel[i]); }
+                    if (g_dialogFocusLabel[0]) { WCatN(out, outCap, Tr(MSG_DIALOG_FOCUS)); WCatN(out, outCap, g_dialogFocusLabel); }
                 }
                 doSpeak = true;
                 g_dialogCollect = false;
@@ -1819,7 +1819,7 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 wchar_t sOut[2048];
                 sOut[0] = 0;
                 if (g_myRankTitle[0]) lstrcpynW(sOut, g_myRankTitle, 1900);
-                if (g_myRankTabName[0]) { OrderAppendSep(sOut); lstrcatW(sOut, g_myRankTabName); }
+                if (g_myRankTabName[0]) { OrderAppendSep(sOut, 1900); WCat(sOut, g_myRankTabName); }
                 int rowsAdded = 0;
                 if (haveBase && KeyIs(g_myRankTabKey, L"$PLAYERDATA_PLAYERRECORD_STORY")) {
                     uint8_t raw[8 * 16];
@@ -1833,10 +1833,10 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                             if (score <= 0) continue;
                             int c1 = (int)w0, c2 = (int)w1, c3 = (int)w2;
                             wchar_t ent[512];
-                            wsprintfW(ent, Tr(MSG_RANK_ENTRY), i + 1, RankLetter(score),
+                            WFormat(ent, Tr(MSG_RANK_ENTRY), i + 1, RankLetter(score),
                                       CharaIdName(c1), CharaIdName(c2), CharaIdName(c3), score);
-                            OrderAppendSep(sOut);
-                            lstrcatW(sOut, ent);
+                            OrderAppendSep(sOut, 1900);
+                            WCat(sOut, ent);
                             rowsAdded++;
                         }
                     }
@@ -1862,8 +1862,8 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                     }
                 }
                 if (rowsAdded == 0) {
-                    OrderAppendSep(sOut);
-                    lstrcatW(sOut, Tr(MSG_RANK_NONE));
+                    OrderAppendSep(sOut, 1900);
+                    WCat(sOut, Tr(MSG_RANK_NONE));
                 } else if (rowsAdded < 0) {
                     // Other tabs currently have no saved records in observed flow; if future records appear,
                     // at least announce the tab so the screen is not silent.
@@ -1877,7 +1877,7 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 wchar_t sOut[512];
                 sOut[0] = 0;
                 lstrcpynW(sOut, Tr(MSG_CONTINUE_ASK), 512);
-                if (g_continueInstr[0]) lstrcatW(sOut, g_continueInstr);
+                if (g_continueInstr[0]) WCat(sOut, g_continueInstr);
                 lstrcpynW(out, sOut, 1900);
                 doSpeak = true;
                 g_continuePromptPending = false;
@@ -1918,8 +1918,8 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                     if (first) {
                         wchar_t sOut[512];
                         lstrcpynW(sOut, Tr(MSG_SERVICE_MENU_NAME), 512);
-                        lstrcatW(sOut, L". ");
-                        lstrcatW(sOut, newLabel);
+                        WCat(sOut, L". ");
+                        WCat(sOut, newLabel);
                         lstrcpynW(out, sOut, 1900);
                     } else {
                         lstrcpynW(out, newLabel, 1900);
@@ -1951,25 +1951,25 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                     const wchar_t* label = g_resScoreRows[i].text;
                     wchar_t val[96];
                     val[0] = 0;
-                    if (KeyIs(key, L"$RESULT_STORY_SCORE_BATTLE")) wsprintfW(val, L"%d", battle);
-                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_LIFE")) wsprintfW(val, L"%d", life);
-                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_TIME")) wsprintfW(val, L"%d", timeA);
-                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_PERFECT")) wsprintfW(val, L"%d", perfect);
-                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_BEAT")) wsprintfW(val, L"%d", beat);
-                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_CONTINUE")) wsprintfW(val, L"%d", noCont);
-                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_CPULEVEL")) wsprintfW(val, L"%d", cpuB);
-                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_TOTAL")) wsprintfW(val, L"%d", total);
+                    if (KeyIs(key, L"$RESULT_STORY_SCORE_BATTLE")) WFormat(val, L"%d", battle);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_LIFE")) WFormat(val, L"%d", life);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_TIME")) WFormat(val, L"%d", timeA);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_PERFECT")) WFormat(val, L"%d", perfect);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_BEAT")) WFormat(val, L"%d", beat);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_CONTINUE")) WFormat(val, L"%d", noCont);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_CPULEVEL")) WFormat(val, L"%d", cpuB);
+                    else if (KeyIs(key, L"$RESULT_STORY_SCORE_TOTAL")) WFormat(val, L"%d", total);
                     else if (KeyIs(key, L"$RESULT_STORY_SCORE_RANK")) lstrcpynW(val, g_resultRank, 96);
-                    OrderAppendSep(sOut);
-                    lstrcatW(sOut, label);
+                    OrderAppendSep(sOut, 1900);
+                    WCat(sOut, label);
                     if (val[0]) {
                         if (!KeyIs(key, L"$RESULT_STORY_SCORE_RANK")) {
-                            lstrcatW(sOut, L": ");
-                            lstrcatW(sOut, val);
-                            if (g_resultUnit[0]) { lstrcatW(sOut, L" "); lstrcatW(sOut, g_resultUnit); }
+                            WCat(sOut, L": ");
+                            WCat(sOut, val);
+                            if (g_resultUnit[0]) { WCat(sOut, L" "); WCat(sOut, g_resultUnit); }
                         } else {
-                            lstrcatW(sOut, L": ");
-                            lstrcatW(sOut, val);
+                            WCat(sOut, L": ");
+                            WCat(sOut, val);
                         }
                     }
                 }
@@ -1990,9 +1990,9 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 sOut[0] = 0;
                 if (!g_ctrlAnnounced && g_ctrlTitle[0]) {
                     lstrcpynW(sOut, g_ctrlTitle, 512);
-                    lstrcatW(sOut, L". ");
+                    WCat(sOut, L". ");
                 }
-                lstrcatW(sOut, mode);
+                WCat(sOut, mode);
                 lstrcpynW(out, sOut, 1900);
                 doSpeak = true;
                 g_ctrlPending = false;
@@ -2025,8 +2025,8 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                     if (!wasFocused) {
                         wchar_t sOut[512];
                         lstrcpynW(sOut, Tr(MSG_RESULT_MENU_NAME), 512);
-                        lstrcatW(sOut, L". ");
-                        lstrcatW(sOut, newLabel);
+                        WCat(sOut, L". ");
+                        WCat(sOut, newLabel);
                         lstrcpynW(out, sOut, 1900);
                     } else {
                         lstrcpynW(out, newLabel, 1900);
@@ -2066,8 +2066,8 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                     if (first && g_handicapTitle[0]) {
                         wchar_t sOut[512];
                         lstrcpynW(sOut, g_handicapTitle, 512);
-                        lstrcatW(sOut, L". ");
-                        lstrcatW(sOut, newLabel);
+                        WCat(sOut, L". ");
+                        WCat(sOut, newLabel);
                         lstrcpynW(out, sOut, 1900);
                     } else {
                         lstrcpynW(out, newLabel, 1900);
@@ -2104,9 +2104,9 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                         SmFocusFromTail(n);
                     }
                     if (g_smAwaitOpen && g_smTitle[0]) lstrcpynW(sOut, g_smTitle, 1900);
-                    if (g_smPageText[0]) { if (sOut[0]) lstrcatW(sOut, L". "); lstrcatW(sOut, g_smPageText); }
-                    if (g_smFocusLabel[0]) { if (sOut[0]) lstrcatW(sOut, L". "); lstrcatW(sOut, g_smFocusLabel); }
-                    if (g_smFocusValue[0]) { lstrcatW(sOut, L". "); lstrcatW(sOut, g_smFocusValue); }
+                    if (g_smPageText[0]) { if (sOut[0]) WCat(sOut, L". "); WCat(sOut, g_smPageText); }
+                    if (g_smFocusLabel[0]) { if (sOut[0]) WCat(sOut, L". "); WCat(sOut, g_smFocusLabel); }
+                    if (g_smFocusValue[0]) { WCat(sOut, L". "); WCat(sOut, g_smFocusValue); }
                     if (g_smAwaitOpen && !sOut[0]) lstrcpynW(sOut, Tr(MSG_MENU_FALLBACK), 1900);
                     g_smAwaitOpen = false; g_smPageChange = false;
                 } else if (n > 0) {
@@ -2116,7 +2116,7 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                         if (g_smFocusLabel[0]) {
                             lstrcpynW(sOut, g_smFocusLabel, 1900);
                             if (g_smFocusValue[0] && lstrcmpW(g_smFocusValue, g_smFocusLabel) != 0) {
-                                lstrcatW(sOut, L". "); lstrcatW(sOut, g_smFocusValue);
+                                WCat(sOut, L". "); WCat(sOut, g_smFocusValue);
                             }
                         }
                     } else if (g_smFocusKey[0] && lstrcmpW(g_smEvt[0].key, g_smFocusKey) == 0) {
@@ -2130,7 +2130,7 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                             else g_smFocusValue[0] = 0;
                             lstrcpynW(sOut, g_smFocusLabel, 1900);
                             if (g_smFocusValue[0] && lstrcmpW(g_smFocusValue, g_smFocusLabel) != 0) {
-                                lstrcatW(sOut, L". "); lstrcatW(sOut, g_smFocusValue);
+                                WCat(sOut, L". "); WCat(sOut, g_smFocusValue);
                             }
                         }
                     } else if (n <= 4) {
@@ -2139,7 +2139,7 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                         if (g_smFocusLabel[0]) {
                             lstrcpynW(sOut, g_smFocusLabel, 1900);
                             if (g_smFocusValue[0] && lstrcmpW(g_smFocusValue, g_smFocusLabel) != 0) {
-                                lstrcatW(sOut, L". "); lstrcatW(sOut, g_smFocusValue);
+                                WCat(sOut, L". "); WCat(sOut, g_smFocusValue);
                             }
                         }
                     } else {
@@ -2148,7 +2148,7 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                         if (g_smFocusLabel[0]) {
                             lstrcpynW(sOut, g_smFocusLabel, 1900);
                             if (g_smFocusValue[0] && lstrcmpW(g_smFocusValue, g_smFocusLabel) != 0) {
-                                lstrcatW(sOut, L". "); lstrcatW(sOut, g_smFocusValue);
+                                WCat(sOut, L". "); WCat(sOut, g_smFocusValue);
                             }
                         }
                     }
@@ -2170,11 +2170,11 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 g_smPreloaded = false;
                 wchar_t sOut[2048]; sOut[0] = 0;
                 if (g_smTitle[0]) lstrcpynW(sOut, g_smTitle, 1900);
-                if (g_smPageText[0]) { if (sOut[0]) lstrcatW(sOut, L". "); lstrcatW(sOut, g_smPageText); }
-                if (g_smFocusLabel[0]) { if (sOut[0]) lstrcatW(sOut, L". "); lstrcatW(sOut, g_smFocusLabel); }
+                if (g_smPageText[0]) { if (sOut[0]) WCat(sOut, L". "); WCat(sOut, g_smPageText); }
+                if (g_smFocusLabel[0]) { if (sOut[0]) WCat(sOut, L". "); WCat(sOut, g_smFocusLabel); }
                 if (g_smFocusValue[0] && lstrcmpW(g_smFocusValue, g_smFocusLabel) != 0) {
-                    if (sOut[0]) lstrcatW(sOut, L". ");
-                    lstrcatW(sOut, g_smFocusValue);
+                    if (sOut[0]) WCat(sOut, L". ");
+                    WCat(sOut, g_smFocusValue);
                 }
                 if (sOut[0]) { lstrcpynW(out, sOut, 1900); doSpeak = true; }
             }
@@ -2183,9 +2183,9 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                     if (g_candValid && g_candLabel[0]) {
                         out[0] = 0;
                         lstrcpynW(out, g_candLabel, 1900);
-                        if (g_candValue[0]) { lstrcatW(out, L". "); lstrcatW(out, g_candValue); }
+                        if (g_candValue[0]) { WCatN(out, outCap, L". "); WCatN(out, outCap, g_candValue); }
                         const wchar_t* d = DescGet(g_candKey);
-                        if (d && d[0]) { lstrcatW(out, L". "); lstrcatW(out, d); }
+                        if (d && d[0]) { WCatN(out, outCap, L". "); WCatN(out, outCap, d); }
                         doSpeak = true;
                         OptPrependTab(out, 1900, now);
                         // candidate becomes the current row for later value changes
@@ -2204,8 +2204,8 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 if (g_curLabel[0]) {
                     out[0] = 0;
                     lstrcpynW(out, g_curLabel, 1900);
-                    if (g_curHasValue && g_curValue[0]) { lstrcatW(out, L". "); lstrcatW(out, g_curValue); }
-                    if (g_curHasDesc && g_curDesc[0]) { lstrcatW(out, L". "); lstrcatW(out, g_curDesc); }
+                    if (g_curHasValue && g_curValue[0]) { WCatN(out, outCap, L". "); WCatN(out, outCap, g_curValue); }
+                    if (g_curHasDesc && g_curDesc[0]) { WCatN(out, outCap, L". "); WCatN(out, outCap, g_curDesc); }
                     doSpeak = true;
                     OptPrependTab(out, 1900, now);
                 }
@@ -2218,12 +2218,12 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 if (idx >= 0 && idx < 16 && ReadBindings(g_bcPlayer, b)) vk = b[idx];
                 out[0] = 0;
                 lstrcpynW(out, g_bcDeviceName, 1900);
-                lstrcatW(out, L". ");
-                lstrcatW(out, g_bcActionLabelValid[idx] && g_bcActionLabel[idx][0] ? g_bcActionLabel[idx] : Tr(MSG_BC_ACTION));
+                WCatN(out, outCap, L". ");
+                WCatN(out, outCap, g_bcActionLabelValid[idx] && g_bcActionLabel[idx][0] ? g_bcActionLabel[idx] : Tr(MSG_BC_ACTION));
                 if (idx >= 0 && idx < 16) {
                     VkName(vk, kn, 64);
-                    lstrcatW(out, Tr(MSG_BC_KEY));
-                    lstrcatW(out, kn);
+                    WCatN(out, outCap, Tr(MSG_BC_KEY));
+                    WCatN(out, outCap, kn);
                 }
                 doSpeak = true;
                 g_bcOpenPending = false;
@@ -2239,8 +2239,8 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                     wchar_t kn[64]; int b[16]; int vk = -1;
                     if (ReadBindings(g_bcPlayer, b)) vk = b[g_bcFocusIdx];
                     VkName(vk, kn, 64);
-                    lstrcatW(out, Tr(MSG_BC_KEY));
-                    lstrcatW(out, kn);
+                    WCatN(out, outCap, Tr(MSG_BC_KEY));
+                    WCatN(out, outCap, kn);
                 }
                 doSpeak = true;
             }
@@ -2324,7 +2324,7 @@ void ReaderOnSetKeyDataPrint(int v) {
         g_smEvtCount = 0; g_smEvtDirty = false;
         lstrcpynW(g_smFocusValue, v ? Tr(MSG_STATE_ON) : Tr(MSG_STATE_OFF), 96);
         lstrcpynW(g_msgPending, Tr(MSG_KEYDATA_PREFIX), 1600);
-        lstrcatW(g_msgPending, g_smFocusValue);
+        WCat(g_msgPending, g_smFocusValue);
         g_msgPendingValid = true; g_msgPendingTick = GetTickCount();
     }
     LeaveCriticalSection(&g_speechCs);
@@ -2344,7 +2344,7 @@ void ReaderOnSetTeamOrder(const int vals[4]) {
             const wchar_t* label = (slot == 0) ? Tr(MSG_ORDER_FIRST)
                                  : (slot == 1) ? Tr(MSG_ORDER_SECOND) : Tr(MSG_ORDER_THIRD);
             lstrcpynW(confirm, label, 512);
-            lstrcatW(confirm, g_orderNames[idx]);
+            WCat(confirm, g_orderNames[idx]);
         }
     }
     LeaveCriticalSection(&g_speechCs);

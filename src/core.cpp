@@ -209,3 +209,66 @@ bool KeyContains(const wchar_t* s, const wchar_t* sub) {
     }
     return false;
 }
+
+void WCatN(wchar_t* dst, int cap, const wchar_t* src) {
+    if (!dst || cap <= 0 || !src) return;
+    int len = lstrlenW(dst);
+    if (len >= cap - 1) return;
+    lstrcpynW(dst + len, src, cap - len);
+}
+
+static void AppendWChar(wchar_t*& p, wchar_t* end, wchar_t c) { if (p < end) *p++ = c; }
+static void AppendWStr(wchar_t*& p, wchar_t* end, const wchar_t* s) {
+    if (!s) s = L"(null)";
+    while (*s && p < end) *p++ = *s++;
+}
+static void AppendWNum(wchar_t*& p, wchar_t* end, unsigned long long v, int width, wchar_t pad, int base, int upper) {
+    wchar_t tmp[32]; int n = 0;
+    if (v == 0) tmp[n++] = L'0';
+    while (v && n < 30) {
+        int d = (int)(v % (unsigned)base);
+        tmp[n++] = (wchar_t)(d < 10 ? (L'0' + d) : ((upper ? L'A' : L'a') + d - 10));
+        v /= (unsigned)base;
+    }
+    while (n < width && n < 30) tmp[n++] = pad;
+    while (n > 0) AppendWChar(p, end, tmp[--n]);
+}
+
+void WFormatN(wchar_t* out, int cap, const wchar_t* fmt, ...) {
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    if (!fmt) return;
+    wchar_t* p = out;
+    wchar_t* end = out + cap - 1;
+    va_list ap;
+    va_start(ap, fmt);
+    while (*fmt && p < end) {
+        if (*fmt != L'%') { *p++ = *fmt++; continue; }
+        fmt++;
+        if (*fmt == L'%') { AppendWChar(p, end, L'%'); fmt++; continue; }
+        wchar_t pad = L' '; int width = 0;
+        if (*fmt == L'0') { pad = L'0'; fmt++; }
+        while (*fmt >= L'0' && *fmt <= L'9') { width = width * 10 + (int)(*fmt - L'0'); fmt++; if (width > 30) width = 30; }
+        while (*fmt == L'l' || *fmt == L'h' || *fmt == L'I' || *fmt == L'6' || *fmt == L'4') fmt++;
+        wchar_t spec = *fmt ? *fmt++ : 0;
+        switch (spec) {
+            case L's': AppendWStr(p, end, va_arg(ap, const wchar_t*)); break;
+            case L'd': case L'i': {
+                int v = va_arg(ap, int);
+                if (v < 0) { AppendWChar(p, end, L'-'); AppendWNum(p, end, (unsigned long long)(-(long long)v), width ? width - 1 : 0, pad, 10, 0); }
+                else AppendWNum(p, end, (unsigned long long)v, width, pad, 10, 0);
+                break;
+            }
+            case L'u': AppendWNum(p, end, va_arg(ap, unsigned int), width, pad, 10, 0); break;
+            case L'x': AppendWNum(p, end, va_arg(ap, unsigned int), width, pad, 16, 0); break;
+            case L'X': AppendWNum(p, end, va_arg(ap, unsigned int), width, pad, 16, 1); break;
+            case L'c': AppendWChar(p, end, (wchar_t)va_arg(ap, int)); break;
+            default:
+                AppendWChar(p, end, L'%');
+                if (spec) AppendWChar(p, end, spec);
+                break;
+        }
+    }
+    va_end(ap);
+    *p = 0;
+}

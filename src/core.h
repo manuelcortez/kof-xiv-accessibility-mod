@@ -32,3 +32,11 @@ void Sanitize(char* s);
 bool KeyIs(const wchar_t* a, const wchar_t* b);
 bool KeyStarts(const wchar_t* s, const wchar_t* pref);
 bool KeyContains(const wchar_t* s, const wchar_t* sub);
+void WCatN(wchar_t* dst, int cap, const wchar_t* src);
+void WFormatN(wchar_t* out, int cap, const wchar_t* fmt, ...);
+template <size_t N>
+inline void WCat(wchar_t (&dst)[N], const wchar_t* src) { WCatN(dst, (int)N, src); }
+template <size_t N, typename... Args>
+inline void WFormat(wchar_t (&dst)[N], const wchar_t* fmt, Args... args) {
+    WFormatN(dst, (int)N, fmt, args...);
+}

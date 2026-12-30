@@ -56,6 +56,28 @@ static void TestSafeReaders() {
     Check(SafeReadWStr(L"abcdef", wb, 4) && lstrcmpW(wb, L"abc") == 0, "SafeReadWStr truncates");
 }
 
+static void TestWCat() {
+    wchar_t buf[8] = L"abc";
+    WCat(buf, L"def");
+    CheckW(buf, L"abcdef", "WCat array fits");
+    WCat(buf, L"ghijklmnop");
+    CheckW(buf, L"abcdefg", "WCat array truncates safely");
+    wchar_t ptrbuf[4] = L"";
+    WCatN(ptrbuf, 4, L"abcdef");
+    CheckW(ptrbuf, L"abc", "WCatN pointer truncates safely");
+}
+
+static void TestWFormat() {
+    wchar_t buf[64];
+    WFormat(buf, L"%s %d %02x %u %c %%", L"x", -5, 0x1a, 7, L'Z');
+    CheckW(buf, L"x -5 1a 7 Z %", "WFormat supported specifiers");
+    WFormat(buf, L"%s", L"abcdefghij");
+    CheckW(buf, L"abcdefghij", "WFormat fits");
+    wchar_t tiny[5];
+    WFormat(tiny, L"%s", L"abcdefghij");
+    CheckW(tiny, L"abcd", "WFormat bounds");
+}
+
 static void TestFormatting() {
     char buf[128];
     FormatString(buf, sizeof(buf), "%s %d %02x %u %c %X %%", "x", -5, 0x1a, 7, 'Z', 0xAB);
@@ -123,7 +145,9 @@ int main() {
     TestKeyHelpers();
     TestSanitize();
     TestSafeReaders();
+    TestWCat();
     TestFormatting();
+    TestWFormat();
     TestRankingDecode();
     TestCharacterNames();
     TestCleanText();

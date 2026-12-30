@@ -161,9 +161,9 @@ static DWORD WINAPI InitThread(LPVOID) {
         bool kStatus = (g_cfg.statusVk && (GetAsyncKeyState(g_cfg.statusVk) & 0x8000) != 0);
         if (kStatus && !hkStatus) {
             wchar_t msg[320];
-            if (g_muted) wsprintfW(msg, Tr(MSG_STATUS_MUTED), g_reader);
-            else         wsprintfW(msg, Tr(MSG_STATUS_BASE), g_reader);
-            if (!g_versionOk) lstrcatW(msg, Tr(MSG_STATUS_UNSUPPORTED));
+            if (g_muted) WFormat(msg, Tr(MSG_STATUS_MUTED), g_reader);
+            else         WFormat(msg, Tr(MSG_STATUS_BASE), g_reader);
+            if (!g_versionOk) WCat(msg, Tr(MSG_STATUS_UNSUPPORTED));
             Speak(msg, true);
         }
         hkStatus = kStatus;
