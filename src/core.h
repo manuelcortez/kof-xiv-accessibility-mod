@@ -32,6 +32,9 @@ void Sanitize(char* s);
 bool KeyIs(const wchar_t* a, const wchar_t* b);
 bool KeyStarts(const wchar_t* s, const wchar_t* pref);
 bool KeyContains(const wchar_t* s, const wchar_t* sub);
+struct MenuEvt { wchar_t key[96]; wchar_t text[128]; };
+const MenuEvt* MenuEvtPickInitial(const MenuEvt* evts, int count, const wchar_t* preferredKey);
+const MenuEvt* MenuEvtPickNew(const MenuEvt* evts, int count, const wchar_t* currentKey);
 void WCatN(wchar_t* dst, int cap, const wchar_t* src);
 void WFormatN(wchar_t* out, int cap, const wchar_t* fmt, ...);
 template <size_t N>

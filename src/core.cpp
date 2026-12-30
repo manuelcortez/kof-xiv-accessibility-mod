@@ -272,3 +272,20 @@ void WFormatN(wchar_t* out, int cap, const wchar_t* fmt, ...) {
     va_end(ap);
     *p = 0;
 }
+
+const MenuEvt* MenuEvtPickInitial(const MenuEvt* evts, int count, const wchar_t* preferredKey) {
+    if (!evts || count <= 0) return nullptr;
+    if (preferredKey && preferredKey[0]) {
+        for (int i = 0; i < count; i++) if (KeyIs(evts[i].key, preferredKey)) return &evts[i];
+    }
+    return &evts[0];
+}
+
+const MenuEvt* MenuEvtPickNew(const MenuEvt* evts, int count, const wchar_t* currentKey) {
+    if (!evts || count <= 0) return nullptr;
+    const MenuEvt* found = nullptr;
+    for (int i = 0; i < count; i++) {
+        if (!KeyIs(evts[i].key, currentKey)) found = &evts[i];
+    }
+    return found;
+}

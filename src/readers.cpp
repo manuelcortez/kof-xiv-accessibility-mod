@@ -213,7 +213,7 @@ static void CtrlSelReset() {
 }
 
 // Result transition menu (06_Result.gfx, SetTransitionMenu)
-struct ResEvt { wchar_t key[64]; wchar_t text[128]; };
+typedef MenuEvt ResEvt;
 static bool    g_resMenuActive = false;
 static bool    g_resMenuFocused = false;
 static wchar_t g_resFocusKey[64] = { 0 };
@@ -234,7 +234,7 @@ static void ResMenuReset() {
 }
 
 // Versus Handicap selection ($MEMBER_HANDICAP, textField options _01.._05)
-struct HandicapEvt { wchar_t key[64]; wchar_t text[128]; };
+typedef MenuEvt HandicapEvt;
 static bool    g_handicapActive = false;
 static bool    g_handicapFocused = false;
 static wchar_t g_handicapTitle[128] = { 0 };
@@ -312,7 +312,7 @@ static void MyRankReset() {
 }
 
 // Story Continue Service menu (STORY_CONTINUESERVICE, options _01.._05)
-struct ServiceEvt { wchar_t key[64]; wchar_t text[128]; };
+typedef MenuEvt ServiceEvt;
 static bool    g_serviceActive = false;
 static bool    g_serviceFocused = false;
 static wchar_t g_serviceFocusKey[64] = { 0 };
@@ -331,7 +331,7 @@ static void ServiceReset() {
 }
 
 // ScreenMenu (pause / tutorial / training screen menu) tracking
-struct SmEvt { wchar_t key[96]; wchar_t text[128]; };
+typedef MenuEvt SmEvt;
 static DWORD   g_smIgnoreBlockUntil = 0;
 static bool    g_smAvailable = false;
 static bool    g_smOpen = false;
@@ -1895,23 +1895,13 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 const wchar_t* newLabel = nullptr;
                 wchar_t newKey[64] = { 0 };
                 bool first = !g_serviceFocused;
-                if (first) {
-                    int pick = -1;
-                    for (int i = 0; i < n; i++)
-                        if (KeyIs(g_serviceEvt[i].key, L"$STORY_CONTINUESERVICE_01")) { pick = i; break; }
-                    if (pick < 0 && n > 0) pick = 0;
-                    if (pick >= 0) {
-                        newLabel = g_serviceEvt[pick].text;
-                        lstrcpynW(newKey, g_serviceEvt[pick].key, 64);
-                    }
-                    g_serviceFocused = true;
-                } else if (n > 0) {
-                    for (int i = 0; i < n; i++) {
-                        if (!KeyIs(g_serviceEvt[i].key, g_serviceFocusKey)) {
-                            newLabel = g_serviceEvt[i].text;
-                            lstrcpynW(newKey, g_serviceEvt[i].key, 64);
-                        }
-                    }
+                const MenuEvt* picked = first
+                    ? MenuEvtPickInitial(g_serviceEvt, n, L"$STORY_CONTINUESERVICE_01")
+                    : MenuEvtPickNew(g_serviceEvt, n, g_serviceFocusKey);
+                if (first) g_serviceFocused = true;
+                if (picked) {
+                    newLabel = picked->text;
+                    lstrcpynW(newKey, picked->key, 64);
                 }
                 if (newLabel && newLabel[0]) {
                     lstrcpynW(g_serviceFocusKey, newKey, 64);
@@ -2005,19 +1995,13 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 bool wasFocused = g_resMenuFocused;
                 const wchar_t* newLabel = nullptr;
                 wchar_t newKey[64] = { 0 };
-                if (!g_resMenuFocused) {
-                    if (n > 0) {
-                        newLabel = g_resEvt[0].text;
-                        lstrcpynW(newKey, g_resEvt[0].key, 64);
-                    }
-                    g_resMenuFocused = true;
-                } else if (n > 0) {
-                    for (int i = 0; i < n; i++) {
-                        if (!KeyIs(g_resEvt[i].key, g_resFocusKey)) {
-                            newLabel = g_resEvt[i].text;
-                            lstrcpynW(newKey, g_resEvt[i].key, 64);
-                        }
-                    }
+                const MenuEvt* picked = !g_resMenuFocused
+                    ? MenuEvtPickInitial(g_resEvt, n, nullptr)
+                    : MenuEvtPickNew(g_resEvt, n, g_resFocusKey);
+                if (!g_resMenuFocused) g_resMenuFocused = true;
+                if (picked) {
+                    newLabel = picked->text;
+                    lstrcpynW(newKey, picked->key, 64);
                 }
                 if (newLabel && newLabel[0]) {
                     lstrcpynW(g_resFocusLabel, newLabel, 128);
@@ -2043,23 +2027,13 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 const wchar_t* newLabel = nullptr;
                 wchar_t newKey[64] = { 0 };
                 bool first = !g_handicapFocused;
-                if (first) {
-                    int pick = -1;
-                    for (int i = 0; i < n; i++)
-                        if (KeyIs(g_handicapEvt[i].key, L"$MEMBER_HANDICAP_03")) { pick = i; break; }
-                    if (pick < 0 && n > 0) pick = n / 2;
-                    if (pick >= 0) {
-                        newLabel = g_handicapEvt[pick].text;
-                        lstrcpynW(newKey, g_handicapEvt[pick].key, 64);
-                    }
-                    g_handicapFocused = true;
-                } else if (n > 0) {
-                    for (int i = 0; i < n; i++) {
-                        if (!KeyIs(g_handicapEvt[i].key, g_handicapFocusKey)) {
-                            newLabel = g_handicapEvt[i].text;
-                            lstrcpynW(newKey, g_handicapEvt[i].key, 64);
-                        }
-                    }
+                const MenuEvt* picked = first
+                    ? MenuEvtPickInitial(g_handicapEvt, n, L"$MEMBER_HANDICAP_03")
+                    : MenuEvtPickNew(g_handicapEvt, n, g_handicapFocusKey);
+                if (first) g_handicapFocused = true;
+                if (picked) {
+                    newLabel = picked->text;
+                    lstrcpynW(newKey, picked->key, 64);
                 }
                 if (newLabel && newLabel[0]) {
                     lstrcpynW(g_handicapFocusKey, newKey, 64);

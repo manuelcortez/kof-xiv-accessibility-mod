@@ -56,6 +56,23 @@ static void TestSafeReaders() {
     Check(SafeReadWStr(L"abcdef", wb, 4) && lstrcmpW(wb, L"abc") == 0, "SafeReadWStr truncates");
 }
 
+static void TestMenuEvtHelpers() {
+    MenuEvt evts[3] = { { L"A", L"Alpha" }, { L"B", L"Beta" }, { L"C", L"Gamma" } };
+    const MenuEvt* init = MenuEvtPickInitial(evts, 3, L"B");
+    Check(init == &evts[1], "MenuEvtPickInitial preferred");
+    init = MenuEvtPickInitial(evts, 3, L"Z");
+    Check(init == &evts[0], "MenuEvtPickInitial fallback first");
+    Check(MenuEvtPickInitial(evts, 0, L"A") == nullptr, "MenuEvtPickInitial empty");
+
+    MenuEvt pair1[2] = { { L"A", L"Alpha" }, { L"B", L"Beta" } };
+    const MenuEvt* n1 = MenuEvtPickNew(pair1, 2, L"A");
+    Check(n1 == &pair1[1], "MenuEvtPickNew old,new");
+    MenuEvt pair2[2] = { { L"B", L"Beta" }, { L"A", L"Alpha" } };
+    const MenuEvt* n2 = MenuEvtPickNew(pair2, 2, L"A");
+    Check(n2 == &pair2[0], "MenuEvtPickNew reversed pair");
+    Check(MenuEvtPickNew(pair1, 0, L"A") == nullptr, "MenuEvtPickNew empty");
+}
+
 static void TestWCat() {
     wchar_t buf[8] = L"abc";
     WCat(buf, L"def");
@@ -145,6 +162,7 @@ int main() {
     TestKeyHelpers();
     TestSanitize();
     TestSafeReaders();
+    TestMenuEvtHelpers();
     TestWCat();
     TestFormatting();
     TestWFormat();
