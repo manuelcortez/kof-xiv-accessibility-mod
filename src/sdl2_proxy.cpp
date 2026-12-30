@@ -398,6 +398,10 @@ enum MsgId {
     MSG_ORDER_SECOND,
     MSG_ORDER_THIRD,
     MSG_COLOR_LABEL,
+    MSG_CTRL_P1_CPU,
+    MSG_CTRL_CPU_CPU,
+    MSG_CTRL_CPU_P2,
+    MSG_RESULT_MENU_NAME,
     MSG_COUNT
 };
 static const wchar_t* const kMsgEs[MSG_COUNT] = {
@@ -441,6 +445,10 @@ static const wchar_t* const kMsgEs[MSG_COUNT] = {
     L"Segundo miembro: ",
     L"Tercer miembro: ",
     L"Color ",
+    L"Jugador 1 contra CPU",
+    L"CPU contra CPU",
+    L"CPU contra Jugador 2",
+    L"Men\u00fa de resultado",
 };
 static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L"KOF 14 accessibility mod loaded. Screen reader test.",
@@ -483,6 +491,10 @@ static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L"Second member: ",
     L"Third member: ",
     L"Color ",
+    L"Player 1 vs CPU",
+    L"CPU vs CPU",
+    L"CPU vs Player 2",
+    L"Result menu",
 };
 
 static const wchar_t* Tr(MsgId id) {
@@ -698,6 +710,44 @@ static void CustomReset() {
     g_customAnnounced = false;
 }
 
+// Versus controller select (03_MemberSelect_sp.gfx, ControllerSelect part)
+static bool    g_ctrlSelActive = false;
+static int     g_ctrlPos = 0; // 0 = P1 (left), 1 = neither (middle), 2 = P2 (right)
+static wchar_t g_ctrlTitle[128] = { 0 };
+static DWORD   g_ctrlTick = 0;
+static bool    g_ctrlPending = false;
+static bool    g_ctrlAnnounced = false;
+
+static void CtrlSelReset() {
+    g_ctrlSelActive = false;
+    g_ctrlPos = 0;
+    g_ctrlTitle[0] = 0;
+    g_ctrlTick = 0;
+    g_ctrlPending = false;
+    g_ctrlAnnounced = false;
+}
+
+// Result transition menu (06_Result.gfx, SetTransitionMenu)
+struct ResEvt { wchar_t key[64]; wchar_t text[128]; };
+static bool    g_resMenuActive = false;
+static bool    g_resMenuFocused = false;
+static wchar_t g_resFocusKey[64] = { 0 };
+static wchar_t g_resFocusLabel[128] = { 0 };
+static ResEvt  g_resEvt[12];
+static int     g_resEvtCount = 0;
+static DWORD   g_resEvtTick = 0;
+static bool    g_resEvtDirty = false;
+
+static void ResMenuReset() {
+    g_resMenuActive = false;
+    g_resMenuFocused = false;
+    g_resFocusKey[0] = 0;
+    g_resFocusLabel[0] = 0;
+    g_resEvtCount = 0;
+    g_resEvtTick = 0;
+    g_resEvtDirty = false;
+}
+
 // ScreenMenu (pause / tutorial / training screen menu) tracking
 struct SmEvt { wchar_t key[96]; wchar_t text[128]; };
 static DWORD   g_smIgnoreBlockUntil = 0;
@@ -818,6 +868,13 @@ static bool IsOptionTabKey(const wchar_t* k) {
     return KeyIs(k, L"$OPTION_SYSTEM_TAB") || KeyIs(k, L"$OPTION_GAME_TAB") ||
            KeyIs(k, L"$OPTION_SOUND_TAB") || KeyIs(k, L"$OPTION_DISPLAY_TAB") ||
            KeyIs(k, L"$OPTION_GRAPHICS_TAB") || KeyIs(k, L"PAUSE_BUTTONCONFIG_S");
+}
+
+static bool IsResultMenuKey(const wchar_t* k) {
+    return KeyIs(k, L"$PAUSE_REMATCH") || KeyIs(k, L"$RESULTMENU_ORDERSELECT") ||
+           KeyIs(k, L"$RESULTMENU_PLAY") || KeyIs(k, L"$RESULTMENU_PLAYER1") ||
+           KeyIs(k, L"$RESULTMENU_REPLAYDATA") || KeyIs(k, L"$PAUSE_MEMBERSELECT") ||
+           KeyIs(k, L"$PAUSE_MAINMENU") || KeyIs(k, L"$PAUSE_ROOMBACK");
 }
 
 static bool SmIsLabelKey(const wchar_t* k) {
@@ -1478,6 +1535,40 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
         return;
     }
 
+    // --- Versus controller select ---
+    if (isTitleText && KeyIs(keyCopy, L"$CONTROLLERSELECT_TITLE")) {
+        g_ctrlSelActive = true;
+        g_ctrlPos = 0;
+        lstrcpynW(g_ctrlTitle, clean, 128);
+        g_ctrlPending = true;
+        g_ctrlAnnounced = false;
+        g_ctrlTick = now;
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (g_ctrlSelActive && (lstrcmpA(inst, "left_cpu_text") == 0 || lstrcmpA(inst, "right_cpu_text") == 0)) {
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (g_ctrlSelActive && isLabel) {
+        g_ctrlSelActive = false;
+        g_ctrlPending = false;
+    }
+
+    // --- Result transition menu (Rematch / Order / Member / Main menu / Replay) ---
+    if ((g_resMenuActive || g_curScreenId == 14) && isDescField && IsResultMenuKey(keyCopy)) {
+        if (!g_resMenuActive) { ResMenuReset(); g_resMenuActive = true; }
+        if (g_resEvtCount < 12) {
+            ResEvt& e = g_resEvt[g_resEvtCount++];
+            lstrcpynW(e.key, keyCopy, 64);
+            lstrcpynW(e.text, clean, 128);
+            g_resEvtTick = now;
+            g_resEvtDirty = true;
+        }
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+
     // --- Customization: color + clothing selection ---
     // On the custom screen both selectors are rendered together:
     // title_text $MEMBER_CUSTOM_COLORSELECT + inst="text" "<font...>$COMMON_N</font>"
@@ -2108,6 +2199,21 @@ static int SdlSymToVk(int sym) {
 static void OnPhysicalKeyDown(int vk) {
     if (vk <= 0) return;
     if (g_cmdOpen) { CmdOnPhysicalKey(vk); return; }
+    if (g_ctrlSelActive && (vk == 0x25 || vk == 0x27)) {
+        EnterCriticalSection(&g_speechCs);
+        if (g_ctrlSelActive) {
+            int np = g_ctrlPos + (vk == 0x27 ? 1 : -1);
+            if (np < 0) np = 0;
+            if (np > 2) np = 2;
+            if (np != g_ctrlPos) {
+                g_ctrlPos = np;
+                g_ctrlPending = true;
+                g_ctrlTick = GetTickCount();
+            }
+        }
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
     if (vk == 0x0D) { // Enter on pause menu "Lista de comandos" opens the command list
         bool openCmd = false;
         EnterCriticalSection(&g_speechCs);
@@ -2537,6 +2643,23 @@ static void HookExi(void* self, void* movie, const char* name, const void* args,
         }
     }
     if (lstrcmpA(n, "GetSerializedBindings") == 0) DumpBindings("GSB");
+    if (lstrcmpA(n, "SetControllerSetting") == 0 && args && nargs >= 2) {
+        int p1 = 0, p2 = 0;
+        ReadGfxIntArg(args, 0, &p1);
+        ReadGfxIntArg(args, 1, &p2);
+        EnterCriticalSection(&g_speechCs);
+        if (p1 && !p2) g_ctrlPos = 0;
+        else if (!p1 && p2) g_ctrlPos = 2;
+        else if (!p1 && !p2) g_ctrlPos = 1;
+        g_ctrlSelActive = false;
+        g_ctrlPending = false;
+        LeaveCriticalSection(&g_speechCs);
+    }
+    if (lstrcmpA(n, "SetResultTransitionMenu") == 0) {
+        EnterCriticalSection(&g_speechCs);
+        ResMenuReset();
+        LeaveCriticalSection(&g_speechCs);
+    }
     if (lstrcmpA(n, "SetMyBustupCharacterNo") == 0 && g_curScreenId == 11) {
         // Entering the customization screen for a character. For the 2nd/3rd member the game
         // does not re-translate the static color/clothing labels, so restart the announcement
@@ -2668,6 +2791,13 @@ static void HookInvoke(void* self, const char* name, void* result, const void* a
             else
                 lstrcpynW(msg, Tr(MSG_DRAW), 128);
             Speak(msg, true, true);
+        }
+        if (lstrcmpA(n, "_root.SetTransitionMenu") == 0) {
+            EnterCriticalSection(&g_speechCs);
+            ResMenuReset();
+            g_resMenuActive = true;
+            g_resEvtTick = GetTickCount();
+            LeaveCriticalSection(&g_speechCs);
         }
         if (lstrcmpA(n, "_root.callScreenMenuInit") == 0) {
             EnterCriticalSection(&g_speechCs);
@@ -2897,6 +3027,8 @@ static void OnScreenChanged(int screenId, DWORD now) {
     OrderReset();
     CustomReset();
     OptReset();
+    CtrlSelReset();
+    ResMenuReset();
     // Dialogs belong to the screen that opened them.
     g_dialogActive = false; g_dialogCollect = false; g_dialogOpenPending = false;
     g_dialogOptCount = 0; g_dialogNavCount = 0;
@@ -3285,6 +3417,61 @@ static DWORD WINAPI InitThread(LPVOID) {
                     lstrcpynW(out, g_dialogFocusLabel[0] ? g_dialogFocusLabel : newKey, 1900);
                     doSpeak = true;
                 }
+            }
+            // Versus controller select: title + current player/CPU assignment
+            if (!doSpeak && g_ctrlSelActive && g_ctrlPending &&
+                (now - g_ctrlTick) >= (DWORD)g_cfg.debounceMs) {
+                const wchar_t* mode = g_ctrlPos == 0 ? Tr(MSG_CTRL_P1_CPU)
+                                    : g_ctrlPos == 1 ? Tr(MSG_CTRL_CPU_CPU) : Tr(MSG_CTRL_CPU_P2);
+                wchar_t sOut[512];
+                sOut[0] = 0;
+                if (!g_ctrlAnnounced && g_ctrlTitle[0]) {
+                    lstrcpynW(sOut, g_ctrlTitle, 512);
+                    lstrcatW(sOut, L". ");
+                }
+                lstrcatW(sOut, mode);
+                lstrcpynW(out, sOut, 1900);
+                doSpeak = true;
+                g_ctrlPending = false;
+                g_ctrlAnnounced = true;
+            }
+            // Result transition menu: announce focused item and changes
+            if (!doSpeak && g_resMenuActive && g_resEvtDirty &&
+                (now - g_resEvtTick) >= (DWORD)g_cfg.debounceMs) {
+                int n = g_resEvtCount;
+                bool wasFocused = g_resMenuFocused;
+                const wchar_t* newLabel = nullptr;
+                wchar_t newKey[64] = { 0 };
+                if (!g_resMenuFocused) {
+                    if (n > 0) {
+                        newLabel = g_resEvt[0].text;
+                        lstrcpynW(newKey, g_resEvt[0].key, 64);
+                    }
+                    g_resMenuFocused = true;
+                } else if (n > 0) {
+                    for (int i = 0; i < n; i++) {
+                        if (!KeyIs(g_resEvt[i].key, g_resFocusKey)) {
+                            newLabel = g_resEvt[i].text;
+                            lstrcpynW(newKey, g_resEvt[i].key, 64);
+                        }
+                    }
+                }
+                if (newLabel && newLabel[0]) {
+                    lstrcpynW(g_resFocusLabel, newLabel, 128);
+                    lstrcpynW(g_resFocusKey, newKey, 64);
+                    if (!wasFocused) {
+                        wchar_t sOut[512];
+                        lstrcpynW(sOut, Tr(MSG_RESULT_MENU_NAME), 512);
+                        lstrcatW(sOut, L". ");
+                        lstrcatW(sOut, newLabel);
+                        lstrcpynW(out, sOut, 1900);
+                    } else {
+                        lstrcpynW(out, newLabel, 1900);
+                    }
+                    doSpeak = true;
+                }
+                g_resEvtCount = 0;
+                g_resEvtDirty = false;
             }
             // ScreenMenu preloaded hidden (e.g. at battle start): keep parsed state, stop watching.
             if (g_smOpen && !g_smVisible && !g_smEvtDirty && g_smPreloaded &&
