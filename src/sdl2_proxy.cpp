@@ -391,6 +391,12 @@ enum MsgId {
     MSG_DIALOG_FOCUS,
     MSG_MENU_FALLBACK,
     MSG_UNKNOWN_READER,
+    MSG_ORDER_MYTEAM,
+    MSG_ORDER_RIVALS,
+    MSG_ORDER_PROMPT,
+    MSG_ORDER_FIRST,
+    MSG_ORDER_SECOND,
+    MSG_ORDER_THIRD,
     MSG_COUNT
 };
 static const wchar_t* const kMsgEs[MSG_COUNT] = {
@@ -427,6 +433,12 @@ static const wchar_t* const kMsgEs[MSG_COUNT] = {
     L". En foco: ",
     L"Men\u00fa",
     L"desconocido",
+    L"Tu equipo",
+    L"Rivales",
+    L"Tu equipo: pulsa 1 para %s, 2 para %s y 3 para %s",
+    L"Primer miembro: ",
+    L"Segundo miembro: ",
+    L"Tercer miembro: ",
 };
 static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L"KOF 14 accessibility mod loaded. Screen reader test.",
@@ -462,6 +474,12 @@ static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L". Focused: ",
     L"Menu",
     L"unknown",
+    L"Your team",
+    L"Opponents",
+    L"Your team: press 1 for %s, 2 for %s and 3 for %s",
+    L"First member: ",
+    L"Second member: ",
+    L"Third member: ",
 };
 
 static const wchar_t* Tr(MsgId id) {
@@ -485,6 +503,7 @@ static void InitLanguage() {
 }
 
 // ---- Menu reader state (Phase 3) -------------------------------------------
+static volatile LONG g_curScreenId = -1;
 static wchar_t g_curLabel[512] = { 0 };
 static wchar_t g_curLabelKey[128] = { 0 };
 static wchar_t g_curValue[256] = { 0 };
@@ -561,6 +580,70 @@ static wchar_t g_telopPendingMsg[1600] = { 0 };
 static DWORD   g_telopPendingTick = 0;
 static bool    g_telopPendingValid = false;
 
+// Order select screen (04_OrderSelect.gfx): two three-character teams
+static wchar_t g_orderTitle[128] = { 0 };
+static wchar_t g_orderMsg[512] = { 0 };
+static wchar_t g_orderNames[8][128];
+static int     g_orderNameCount = 0;
+static DWORD   g_orderTick = 0;
+static bool    g_orderPending = false;
+static bool    g_orderAnnounced = false;
+static int     g_orderChosen[3] = { -1, -1, -1 };
+
+static void OrderReset() {
+    g_orderTitle[0] = 0;
+    g_orderMsg[0] = 0;
+    g_orderNameCount = 0;
+    g_orderTick = 0;
+    g_orderPending = false;
+    g_orderAnnounced = false;
+    g_orderChosen[0] = g_orderChosen[1] = g_orderChosen[2] = -1;
+}
+
+static void OrderAppendSep(wchar_t* out) {
+    if (!out[0]) return;
+    wchar_t last = out[lstrlenW(out) - 1];
+    if (last == L'.' || last == L'!' || last == L'?' || last == L':') lstrcatW(out, L" ");
+    else lstrcatW(out, L". ");
+}
+
+static void BuildOrderSpeech(wchar_t* out, int cap) {
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    if (g_orderTitle[0]) lstrcpynW(out, g_orderTitle, cap);
+    if (g_orderMsg[0]) {
+        OrderAppendSep(out);
+        lstrcatW(out, g_orderMsg);
+    }
+    int half = g_orderNameCount;
+    if (g_orderNameCount >= 2 && (g_orderNameCount % 2) == 0) half = g_orderNameCount / 2;
+    if (half > 0) {
+        OrderAppendSep(out);
+        if (half == 3) {
+            wchar_t p[1024];
+            p[0] = 0;
+            wsprintfW(p, Tr(MSG_ORDER_PROMPT), g_orderNames[2], g_orderNames[1], g_orderNames[0]);
+            lstrcatW(out, p);
+        } else {
+            lstrcatW(out, Tr(MSG_ORDER_MYTEAM));
+            lstrcatW(out, L": ");
+            for (int i = 0; i < half; i++) {
+                if (i) lstrcatW(out, L", ");
+                lstrcatW(out, g_orderNames[i]);
+            }
+        }
+    }
+    if (g_orderNameCount > half) {
+        OrderAppendSep(out);
+        lstrcatW(out, Tr(MSG_ORDER_RIVALS));
+        lstrcatW(out, L": ");
+        for (int i = half; i < g_orderNameCount; i++) {
+            if (i > half) lstrcatW(out, L", ");
+            lstrcatW(out, g_orderNames[i]);
+        }
+    }
+}
+
 // ScreenMenu (pause / tutorial / training screen menu) tracking
 struct SmEvt { wchar_t key[96]; wchar_t text[128]; };
 static DWORD   g_smIgnoreBlockUntil = 0;
@@ -579,9 +662,20 @@ static SmEvt   g_smEvt[96];
 static int     g_smEvtCount = 0;
 static DWORD   g_smEvtTick = 0;
 static bool    g_smEvtDirty = false;
+static bool    g_smVisible = false;
+static bool    g_smPreloaded = false;
+static bool    g_smOpenAnnounce = false;
+static DWORD   g_smOpenAnnounceTick = 0;
+static int     g_smVisLastLogged = -1;
+static DWORD   g_smLastVisQuery = 0;
+static bool    g_smVisAvailChecked = false;
+static bool    g_smVisAvail = false;
+static bool    QueryScreenMenuOpen(void* wrapper);
 
 static void SmClose() {
     g_smOpen = false;
+    g_smPreloaded = false;
+    g_smOpenAnnounce = false;
     g_smClosePending = false;
     g_smEvtDirty = false;
     g_smEvtCount = 0;
@@ -1321,6 +1415,38 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
         g_telopPendingValid = true;
         LeaveCriticalSection(&g_speechCs);
         return;
+    }
+
+    // --- Order select screen (04_OrderSelect.gfx) ---
+    // The movie translates all six roster names as name_text at load. Do not treat them as a
+    // dialogue speaker; collect both teams and announce them together with the screen title.
+    if (g_curScreenId == 12) {
+        if (isTitleText && KeyIs(keyCopy, L"$ORDER_TITLE")) {
+            g_orderTitle[0] = 0; g_orderMsg[0] = 0; g_orderNameCount = 0;
+            lstrcpynW(g_orderTitle, clean, 128);
+            g_orderPending = true; g_orderAnnounced = false; g_orderTick = now;
+            LeaveCriticalSection(&g_speechCs);
+            return;
+        }
+        if (isDescField && KeyIs(keyCopy, L"$ORDER_MESSAGE")) {
+            lstrcpynW(g_orderMsg, clean, 512);
+            g_orderPending = true; g_orderTick = now;
+            LeaveCriticalSection(&g_speechCs);
+            return;
+        }
+        if (isNameText && (KeyStarts(keyCopy, L"NAME_") || KeyStarts(keyCopy, L"FULLNAME_"))) {
+            bool dup = false;
+            for (int i = 0; i < g_orderNameCount; i++)
+                if (lstrcmpW(g_orderNames[i], clean) == 0) { dup = true; break; }
+            if (!dup && g_orderNameCount < 8) lstrcpynW(g_orderNames[g_orderNameCount++], clean, 128);
+            g_orderPending = true; g_orderTick = now;
+            LeaveCriticalSection(&g_speechCs);
+            return;
+        }
+        if (isDescField && KeyStarts(keyCopy, L"$GUIDE_")) {
+            LeaveCriticalSection(&g_speechCs);
+            return;
+        }
     }
 
     // --- Command list (training pause > Lista de comandos) ---
@@ -2085,6 +2211,27 @@ static bool ReadGfxStrArg(const void* args, int idx, wchar_t* out, int cap) {
     return true;
 }
 
+static bool ReadGfxIntArg(const void* args, int idx, int* out) {
+    if (!args || !out) return false;
+    const uint8_t* p = (const uint8_t*)args + (size_t)idx * 0x30;
+    uint32_t type = 0;
+    if (!SafeMem(p + 0x18, &type, 4)) return false;
+    uint32_t t = type & 0x1F;
+    if (t == 3) {
+        int32_t v = 0;
+        if (!SafeMem(p + 0x20, &v, 4)) return false;
+        *out = (int)v;
+        return true;
+    }
+    if (t == 4) {
+        uint32_t v = 0;
+        if (!SafeMem(p + 0x20, &v, 4)) return false;
+        *out = (int)v;
+        return true;
+    }
+    return false;
+}
+
 static bool ReadGfxStrValue(const void* val, char* out, int cap) {
     if (!out || cap <= 0) return false;
     out[0] = 0;
@@ -2219,6 +2366,29 @@ static void HookExi(void* self, void* movie, const char* name, const void* args,
         }
     }
     if (lstrcmpA(n, "GetSerializedBindings") == 0) DumpBindings("GSB");
+    if (lstrcmpA(n, "SetTeamOrder") == 0 && args && nargs >= 4 && g_curScreenId == 12) {
+        int vals[4] = { -1, -1, -1, -1 };
+        for (int i = 0; i < 4; i++) if (!ReadGfxIntArg(args, i, &vals[i])) vals[i] = -1;
+        if (vals[0] == 0) { // Team 0 = player's team; team 1 is decided by the CPU.
+            wchar_t confirm[512] = { 0 };
+            EnterCriticalSection(&g_speechCs);
+            int half = g_orderNameCount;
+            if (g_orderNameCount >= 2 && (g_orderNameCount % 2) == 0) half = g_orderNameCount / 2;
+            for (int slot = 0; slot < 3; slot++) {
+                int idx = vals[slot + 1];
+                if (idx < 0 || idx == g_orderChosen[slot]) continue;
+                g_orderChosen[slot] = idx;
+                if (idx < half && idx < g_orderNameCount) {
+                    const wchar_t* label = (slot == 0) ? Tr(MSG_ORDER_FIRST)
+                                         : (slot == 1) ? Tr(MSG_ORDER_SECOND) : Tr(MSG_ORDER_THIRD);
+                    lstrcpynW(confirm, label, 512);
+                    lstrcatW(confirm, g_orderNames[idx]);
+                }
+            }
+            LeaveCriticalSection(&g_speechCs);
+            if (confirm[0]) Speak(confirm, true, true);
+        }
+    }
     if (lstrcmpA(n, "PlaySoundSEByName") == 0 && args) {
         const uint8_t* p = (const uint8_t*)args;
         uint32_t type = 0; const void* s = nullptr; char snd[128] = { 0 };
@@ -2323,13 +2493,17 @@ static void HookInvoke(void* self, const char* name, void* result, const void* a
             g_smAvailable = true;
             if (!g_smOpen) {
                 // Opening the menu does not always re-emit title/page/render (e.g. training pause
-                // opened with Esc after the round started). Reset cleanly; a real full render will
-                // arrive with title_text/page, otherwise the first small block is a focus move.
+                // opened with Esc after the round started). If the movie was already rendered while
+                // hidden, keep that state so opening can announce the focused row.
+                bool keep = g_smPreloaded && (g_smTitle[0] || g_smPageText[0] || g_smFocusLabel[0]);
                 g_smOpen = true;
                 g_smEvtCount = 0; g_smEvtDirty = false;
                 g_smAwaitOpen = false; g_smPageChange = false;
-                g_smTitle[0] = 0; g_smPageText[0] = 0;
-                g_smFocusKey[0] = 0; g_smFocusLabel[0] = 0; g_smFocusValue[0] = 0;
+                g_smOpenAnnounce = false;
+                if (!keep) {
+                    g_smTitle[0] = 0; g_smPageText[0] = 0;
+                    g_smFocusKey[0] = 0; g_smFocusLabel[0] = 0; g_smFocusValue[0] = 0;
+                }
             } else {
                 g_smPageChange = false;
             }
@@ -2377,12 +2551,53 @@ static void HookInvoke(void* self, const char* name, void* result, const void* a
         }
     }
     if (g_invokeOrig) g_invokeOrig(self, name, result, args, a5);
+    DWORD qnow = GetTickCount();
+    if (self && g_hooksAllowed && (g_smOpen || lstrcmpA(n, "_root.callScreenMenuInit") == 0) &&
+        (qnow - g_smLastVisQuery) >= 50) {
+        g_smLastVisQuery = qnow;
+        QueryScreenMenuOpen(self);
+    }
 }
 
 typedef bool (*AvailFn)(void* self, const char* name);
 static AvailFn g_availOrig = nullptr;
 static char g_lastAvail[128] = { 0 };
 static DWORD g_lastAvailTick = 0;
+
+static bool QueryScreenMenuOpen(void* wrapper) {
+    if (!wrapper || !g_invokeOrig) return false;
+    if (!g_smVisAvailChecked) {
+        g_smVisAvailChecked = true;
+        g_smVisAvail = g_availOrig ? g_availOrig(wrapper, "_root.IsOpenScreenMenu") : false;
+        Log("SMVIS avail=%d", g_smVisAvail ? 1 : 0);
+    }
+    if (!g_smVisAvail) return false;
+    uint8_t res[0x30];
+    memset(res, 0, sizeof(res));
+    uint64_t ff = ~0ULL;
+    memcpy(res, &ff, 8);
+    memcpy(res + 8, &ff, 8);
+    g_invokeOrig(wrapper, "_root.IsOpenScreenMenu", res, nullptr, 0);
+    uint32_t type = 0;
+    memcpy(&type, res + 0x18, 4);
+    uint8_t b = 0;
+    memcpy(&b, res + 0x20, 1);
+    int t = (int)(type & 0x1F);
+    bool open = (t == 2) && ((b & 1) != 0);
+    int v = (t == 2) ? (int)(b & 1) : -1;
+    if (v != g_smVisLastLogged) {
+        g_smVisLastLogged = v;
+        Log("SMVIS type=%u value=0x%x open=%d", type, b, open ? 1 : 0);
+    }
+    bool wasVisible = g_smVisible;
+    g_smVisible = open;
+    if (!wasVisible && open && g_smOpen && g_smPreloaded && !g_smEvtDirty) {
+        // The menu movie was preloaded/rendered while hidden; it is now really on screen.
+        g_smOpenAnnounce = true;
+        g_smOpenAnnounceTick = GetTickCount();
+    }
+    return open;
+}
 
 static bool HookIsAvailable(void* self, const char* name) {
     char n[128];
@@ -2454,7 +2669,6 @@ static bool InstallAbsHook(uintptr_t rva, const uint8_t* sig, size_t sigLen, int
 // screen transition independent of translation bursts.
 typedef void (*ScreenLoadFn)(void* self, int screenId, void* param);
 static ScreenLoadFn g_screenLoadOrig = nullptr;
-static volatile LONG g_curScreenId = -1;
 static char g_curScreenFile[64] = { 0 };
 static DWORD g_lastScreenTick = 0;
 
@@ -2497,6 +2711,8 @@ static bool ScreenIsMainMenu(int id) { return id >= 2 && id <= 8; }
 static void OnScreenChanged(int screenId, DWORD now) {
     if (ScreenIsOverlay(screenId)) return;
     ResetGenericReaderState();
+    SmClose();
+    OrderReset();
     // Dialogs belong to the screen that opened them.
     g_dialogActive = false; g_dialogCollect = false; g_dialogOpenPending = false;
     g_dialogOptCount = 0; g_dialogNavCount = 0;
@@ -2745,6 +2961,15 @@ static DWORD WINAPI InitThread(LPVOID) {
                 g_speakerName[0] = 0;
                 doSpeak = true;
             }
+            // Order select: title + message + both team rosters in one utterance
+            if (!doSpeak && g_orderPending && !g_orderAnnounced && g_orderNameCount > 0 &&
+                (now - g_orderTick) >= (DWORD)g_cfg.debounceMs) {
+                wchar_t sOut[2048];
+                BuildOrderSpeech(sOut, 1900);
+                if (sOut[0]) { lstrcpynW(out, sOut, 1900); doSpeak = true; }
+                g_orderPending = false;
+                g_orderAnnounced = true;
+            }
             // Command list: character selector speech
             if (!doSpeak && g_cmdOpen && g_cmdCharEvtDirty && (now - g_cmdCharEvtTick) >= (DWORD)g_cfg.dialogMs) {
                 g_cmdCharEvtDirty = false;
@@ -2830,8 +3055,14 @@ static DWORD WINAPI InitThread(LPVOID) {
                     doSpeak = true;
                 }
             }
+            // ScreenMenu preloaded hidden (e.g. at battle start): keep parsed state, stop watching.
+            if (g_smOpen && !g_smVisible && !g_smEvtDirty && g_smPreloaded &&
+                (now - g_smEvtTick) > 350) {
+                g_smOpen = false;
+            }
             // ScreenMenu (pause) block processing
             if (!doSpeak && g_smOpen && g_smEvtDirty && (now - g_smEvtTick) >= (DWORD)g_cfg.debounceMs) {
+                bool visible = g_smVisible;
                 int n = g_smEvtCount;
                 wchar_t sOut[2048]; sOut[0] = 0;
                 bool smallMov = (n >= 2 && n <= 4 && g_smFocusKey[0] && lstrcmpW(g_smEvt[0].key, g_smFocusKey) == 0);
@@ -2901,6 +3132,28 @@ static DWORD WINAPI InitThread(LPVOID) {
                     }
                 }
                 g_smEvtCount = 0; g_smEvtDirty = false;
+                g_smOpenAnnounce = false;
+                if (visible) {
+                    g_smPreloaded = false;
+                    if (sOut[0]) { lstrcpynW(out, sOut, 1900); doSpeak = true; }
+                } else {
+                    // Render of a hidden ScreenMenu (preloaded at match start): absorb silently.
+                    g_smPreloaded = true;
+                }
+            }
+            // ScreenMenu opened for real without re-emitting its render.
+            if (!doSpeak && g_smOpen && g_smVisible && g_smPreloaded && g_smOpenAnnounce &&
+                (now - g_smOpenAnnounceTick) >= (DWORD)g_cfg.debounceMs) {
+                g_smOpenAnnounce = false;
+                g_smPreloaded = false;
+                wchar_t sOut[2048]; sOut[0] = 0;
+                if (g_smTitle[0]) lstrcpynW(sOut, g_smTitle, 1900);
+                if (g_smPageText[0]) { if (sOut[0]) lstrcatW(sOut, L". "); lstrcatW(sOut, g_smPageText); }
+                if (g_smFocusLabel[0]) { if (sOut[0]) lstrcatW(sOut, L". "); lstrcatW(sOut, g_smFocusLabel); }
+                if (g_smFocusValue[0] && lstrcmpW(g_smFocusValue, g_smFocusLabel) != 0) {
+                    if (sOut[0]) lstrcatW(sOut, L". ");
+                    lstrcatW(sOut, g_smFocusValue);
+                }
                 if (sOut[0]) { lstrcpynW(out, sOut, 1900); doSpeak = true; }
             }
             if (!doSpeak && g_batchMode) {
