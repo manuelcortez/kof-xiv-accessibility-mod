@@ -153,6 +153,7 @@ static DWORD WINAPI InitThread(LPVOID) {
 
         bool c = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
         if (c && !ctrl) {
+            ReaderCancelSpeech();
             SpeechSilence();
             Log("hotkey Ctrl: silence");
         }

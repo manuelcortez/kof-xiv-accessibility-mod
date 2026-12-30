@@ -56,6 +56,15 @@ static void TestSafeReaders() {
     Check(SafeReadWStr(L"abcdef", wb, 4) && lstrcmpW(wb, L"abc") == 0, "SafeReadWStr truncates");
 }
 
+static void TestTranslationKeyDetection() {
+    Check(LooksLikeTranslationKey(L"$PROLOGUE_C01"), "key with $");
+    Check(LooksLikeTranslationKey(L"MOVIE_BOSS_AFTER_JAPAN_C05_1"), "key without $");
+    Check(!LooksLikeTranslationKey(L"K.O."), "literal punctuation");
+    Check(!LooksLikeTranslationKey(L"ROUND 1"), "literal with space");
+    Check(!LooksLikeTranslationKey(L"FIGHT"), "literal word");
+    Check(!LooksLikeTranslationKey(L""), "empty");
+}
+
 static void TestMenuEvtHelpers() {
     MenuEvt evts[3] = { { L"A", L"Alpha" }, { L"B", L"Beta" }, { L"C", L"Gamma" } };
     const MenuEvt* init = MenuEvtPickInitial(evts, 3, L"B");
@@ -160,6 +169,7 @@ static void TestMessages() {
 
 int main() {
     TestKeyHelpers();
+    TestTranslationKeyDetection();
     TestSanitize();
     TestSafeReaders();
     TestMenuEvtHelpers();

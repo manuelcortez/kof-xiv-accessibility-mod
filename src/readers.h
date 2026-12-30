@@ -21,3 +21,5 @@ bool ReaderScreenMenuQueryWanted();
 void ReaderSetScreenMenuVisible(bool open);
 void ReaderSetBattleCaharaArg(int v);
 void ReaderSetBattleCaharaResult(int v);
+void ReaderSetOrderTeamId(int team, int slot, int id);
+void ReaderCancelSpeech();

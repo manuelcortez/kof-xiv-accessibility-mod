@@ -289,3 +289,19 @@ const MenuEvt* MenuEvtPickNew(const MenuEvt* evts, int count, const wchar_t* cur
     }
     return found;
 }
+
+bool LooksLikeTranslationKey(const wchar_t* s) {
+    if (!s || !s[0]) return false;
+    if (*s == L'$') s++;
+    bool hasAlpha = false, hasUnderscore = false;
+    int len = 0;
+    for (; *s; s++) {
+        wchar_t c = *s;
+        if (c == L'_') { hasUnderscore = true; }
+        else if (c >= L'A' && c <= L'Z') { hasAlpha = true; }
+        else if (c >= L'0' && c <= L'9') { }
+        else return false;
+        if (++len > 96) return false;
+    }
+    return hasAlpha && hasUnderscore;
+}

@@ -111,6 +111,8 @@ static wchar_t g_orderTitle[128] = { 0 };
 static wchar_t g_orderMsg[512] = { 0 };
 static wchar_t g_orderNames[8][128];
 static int     g_orderNameCount = 0;
+static int     g_orderTeamId[2][3] = { { -1, -1, -1 }, { -1, -1, -1 } };
+static bool    g_orderMsgSeen = false;
 static DWORD   g_orderTick = 0;
 static bool    g_orderPending = false;
 static bool    g_orderAnnounced = false;
@@ -120,6 +122,9 @@ static void OrderReset() {
     g_orderTitle[0] = 0;
     g_orderMsg[0] = 0;
     g_orderNameCount = 0;
+    g_orderTeamId[0][0] = g_orderTeamId[0][1] = g_orderTeamId[0][2] = -1;
+    g_orderTeamId[1][0] = g_orderTeamId[1][1] = g_orderTeamId[1][2] = -1;
+    g_orderMsgSeen = false;
     g_orderTick = 0;
     g_orderPending = false;
     g_orderAnnounced = false;
@@ -141,31 +146,56 @@ static void BuildOrderSpeech(wchar_t* out, int cap) {
         OrderAppendSep(out, cap);
         WCatN(out, cap, g_orderMsg);
     }
+    // Prefer actual team member IDs captured from GetGameParam(4, team, slot).
+    // This handles solo opponents (e.g. story bosses) where the remaining slots are -1
+    // and avoids announcing placeholder names (duplicated Kyo entries).
+    int ownCount = 0, rivalCount = 0;
+    for (int i = 0; i < 3; i++) {
+        if (g_orderTeamId[0][i] >= 0) ownCount++;
+        if (g_orderTeamId[1][i] >= 0) rivalCount++;
+    }
+    bool useIds = (ownCount > 0 || rivalCount > 0);
+    wchar_t ownNames[3][128];
+    wchar_t rivalNames[3][128];
+    ownNames[0][0] = rivalNames[0][0] = 0;
+    if (useIds) {
+        int oi = 0, ri = 0;
+        for (int i = 0; i < 3; i++) {
+            if (g_orderTeamId[0][i] >= 0 && oi < 3) lstrcpynW(ownNames[oi++], CharaIdName(g_orderTeamId[0][i]), 128);
+            if (g_orderTeamId[1][i] >= 0 && ri < 3) lstrcpynW(rivalNames[ri++], CharaIdName(g_orderTeamId[1][i]), 128);
+        }
+        ownCount = oi; rivalCount = ri;
+    }
     int half = g_orderNameCount;
-    if (g_orderNameCount >= 2 && (g_orderNameCount % 2) == 0) half = g_orderNameCount / 2;
-    if (half > 0) {
+    if (!useIds && g_orderNameCount >= 2 && (g_orderNameCount % 2) == 0) half = g_orderNameCount / 2;
+    if (useIds || half > 0) {
         OrderAppendSep(out, cap);
-        if (half == 3) {
+        if ((useIds ? ownCount : half) == 3) {
             wchar_t p[1024];
             p[0] = 0;
-            WFormat(p, Tr(MSG_ORDER_PROMPT), g_orderNames[2], g_orderNames[1], g_orderNames[0]);
+            const wchar_t* a = useIds ? ownNames[2] : g_orderNames[2];
+            const wchar_t* b = useIds ? ownNames[1] : g_orderNames[1];
+            const wchar_t* c = useIds ? ownNames[0] : g_orderNames[0];
+            WFormat(p, Tr(MSG_ORDER_PROMPT), a, b, c);
             WCatN(out, cap, p);
         } else {
+            int cnt = useIds ? ownCount : half;
             WCatN(out, cap, Tr(MSG_ORDER_MYTEAM));
             WCatN(out, cap, L": ");
-            for (int i = 0; i < half; i++) {
+            for (int i = 0; i < cnt; i++) {
                 if (i) WCatN(out, cap, L", ");
-                WCatN(out, cap, g_orderNames[i]);
+                WCatN(out, cap, useIds ? ownNames[i] : g_orderNames[i]);
             }
         }
     }
-    if (g_orderNameCount > half) {
+    int rCount = useIds ? rivalCount : (g_orderNameCount - half);
+    if (rCount > 0) {
         OrderAppendSep(out, cap);
         WCatN(out, cap, Tr(MSG_ORDER_RIVALS));
         WCatN(out, cap, L": ");
-        for (int i = half; i < g_orderNameCount; i++) {
-            if (i > half) WCatN(out, cap, L", ");
-            WCatN(out, cap, g_orderNames[i]);
+        for (int i = 0; i < rCount; i++) {
+            if (i) WCatN(out, cap, L", ");
+            WCatN(out, cap, useIds ? rivalNames[i] : g_orderNames[half + i]);
         }
     }
 }
@@ -193,6 +223,79 @@ static void CustomReset() {
     g_customTick = 0;
     g_customPending = false;
     g_customAnnounced = false;
+}
+
+// Credits screen (09_Credits.gfx, screen 16): all 344 rows are populated at load
+// in row order, but most strings are literal text that Translate() returns
+// unchanged. Capture every category/job/name field and rebuild the visual lines
+// (job + name on the same row is announced as "Job: Name").
+static wchar_t g_creditPendingJob[256] = { 0 };
+static int     g_readerScreenId = -1;
+static bool    g_creditCancelSpeech = false;
+struct CreditLine { wchar_t text[512]; };
+#define CREDIT_MAX_LINES 512
+static CreditLine g_creditLines[CREDIT_MAX_LINES];
+static int     g_creditCount = 0;
+static int     g_creditRead = 0;
+static bool    g_creditActive = false;
+static bool    g_creditStarted = false;
+static bool    g_creditCancelled = false;
+static DWORD   g_creditLastTick = 0;
+static DWORD   g_creditNextTick = 0;
+
+static void CreditsReset() {
+    g_creditPendingJob[0] = 0;
+    g_creditCount = 0;
+    g_creditRead = 0;
+    g_creditActive = false;
+    g_creditStarted = false;
+    g_creditCancelled = false;
+    g_creditLastTick = 0;
+    g_creditNextTick = 0;
+}
+
+static void CreditsAddLine(const wchar_t* text) {
+    if (!text || !text[0]) return;
+    if (g_creditCount >= CREDIT_MAX_LINES) return;
+    lstrcpynW(g_creditLines[g_creditCount].text, text, 512);
+    g_creditCount++;
+}
+
+static void CreditsFlushPendingJob() {
+    if (!g_creditPendingJob[0]) return;
+    CreditsAddLine(g_creditPendingJob);
+    g_creditPendingJob[0] = 0;
+}
+
+static void CreditsFeed(const char* inst, const wchar_t* text, DWORD now) {
+    if (!text || !text[0]) return;
+    if (!g_creditActive) {
+        CreditsReset();
+        g_creditActive = true;
+    }
+    g_creditLastTick = now;
+    bool isCategory = (lstrcmpA(inst, "category_text") == 0);
+    bool isJob = (lstrcmpA(inst, "job_text") == 0);
+    bool isName = (lstrcmpA(inst, "name_text") == 0);
+    if (isCategory) {
+        CreditsFlushPendingJob();
+        CreditsAddLine(text);
+    } else if (isJob) {
+        CreditsFlushPendingJob();
+        lstrcpynW(g_creditPendingJob, text, 256);
+    } else if (isName) {
+        if (g_creditPendingJob[0]) {
+            wchar_t line[512];
+            line[0] = 0;
+            lstrcpynW(line, g_creditPendingJob, 512);
+            WCatN(line, 512, L": ");
+            WCatN(line, 512, text);
+            g_creditPendingJob[0] = 0;
+            CreditsAddLine(line);
+        } else {
+            CreditsAddLine(text);
+        }
+    }
 }
 
 // Versus controller select (03_MemberSelect_sp.gfx, ControllerSelect part)
@@ -780,6 +883,18 @@ void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* rawResult)
     wchar_t clean[1024];
     CleanText(rawResult, clean, 1024);
     if (!clean[0]) return;
+    DWORD now = GetTickCount();
+    if (g_curScreenId == 16) {
+        // Credits fields are literal text from the movie; never treat them as a
+        // dialogue speaker or menu description.
+        if (lstrcmpA(inst, "category_text") == 0 || lstrcmpA(inst, "job_text") == 0 ||
+            lstrcmpA(inst, "name_text") == 0) {
+            EnterCriticalSection(&g_speechCs);
+            CreditsFeed(inst, clean, now);
+            LeaveCriticalSection(&g_speechCs);
+            return;
+        }
+    }
     bool isTitleMain = (lstrcmpA(inst, "title") == 0);
     bool isTitleText = (lstrcmpA(inst, "title_text") == 0);
     wchar_t keyCopy[128] = { 0 };
@@ -795,7 +910,6 @@ void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* rawResult)
     bool isFieldTitle = (lstrcmpA(inst, "textFieldTitle") == 0);
     bool isLabel = (isTitleMain || isTitleText) && !isPercentValue;
 
-    DWORD now = GetTickCount();
     EnterCriticalSection(&g_speechCs);
 
     // --- Story telop / subtitles ---
@@ -1014,6 +1128,8 @@ void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* rawResult)
     if (g_curScreenId == 12) {
         if (isTitleText && KeyIs(keyCopy, L"$ORDER_TITLE")) {
             g_orderTitle[0] = 0; g_orderMsg[0] = 0; g_orderNameCount = 0;
+            g_orderMsgSeen = false;
+            g_orderChosen[0] = g_orderChosen[1] = g_orderChosen[2] = -1;
             lstrcpynW(g_orderTitle, clean, 128);
             g_orderPending = true; g_orderAnnounced = false; g_orderTick = now;
             LeaveCriticalSection(&g_speechCs);
@@ -1021,14 +1137,18 @@ void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* rawResult)
         }
         if (isDescField && KeyIs(keyCopy, L"$ORDER_MESSAGE")) {
             lstrcpynW(g_orderMsg, clean, 512);
+            g_orderMsgSeen = true;
             g_orderPending = true; g_orderTick = now;
             LeaveCriticalSection(&g_speechCs);
             return;
         }
         if (isNameText && (KeyStarts(keyCopy, L"NAME_") || KeyStarts(keyCopy, L"FULLNAME_"))) {
-            // Both teams can share characters (e.g. mirror teams), so duplicates are valid.
-            if (g_orderNameCount < 8) lstrcpynW(g_orderNames[g_orderNameCount++], clean, 128);
-            g_orderPending = true; g_orderTick = now;
+            // Before $ORDER_MESSAGE the boss screen may emit a boss-name label; ignore it.
+            if (g_orderMsgSeen) {
+                // Both teams can share characters (e.g. mirror teams), so duplicates are valid.
+                if (g_orderNameCount < 8) lstrcpynW(g_orderNames[g_orderNameCount++], clean, 128);
+                g_orderPending = true; g_orderTick = now;
+            }
             LeaveCriticalSection(&g_speechCs);
             return;
         }
@@ -1616,6 +1736,11 @@ static bool ScreenIsMainMenu(int id) { return id >= 2 && id <= 8; }
 // new one, and clear per-screen modes.
 void OnScreenChanged(int screenId, DWORD now) {
     if (ScreenIsOverlay(screenId)) return;
+    if (g_readerScreenId == 16 && screenId != 16) {
+        // Leaving credits: drop the remaining queued credit lines and silence TTS.
+        g_creditCancelSpeech = true;
+    }
+    g_readerScreenId = screenId;
     ResetGenericReaderState();
     SmClose();
     OrderReset();
@@ -1628,6 +1753,7 @@ void OnScreenChanged(int screenId, DWORD now) {
     ContinueReset();
     MyRankReset();
     ServiceReset();
+    CreditsReset();
     // Dialogs belong to the screen that opened them.
     g_dialogActive = false; g_dialogCollect = false; g_dialogOpenPending = false;
     g_dialogOptCount = 0; g_dialogNavCount = 0;
@@ -1653,12 +1779,36 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
     bool speakNonInterrupt = false;
     if (out && outCap > 0) out[0] = 0;
     EnterCriticalSection(&g_speechCs);
+            if (g_creditCancelSpeech) {
+                g_creditCancelSpeech = false;
+                SpeechSilence();
+            }
             if (g_smClosePending && (now - g_smCloseTick) >= 150) SmClose();
             // Telop / story subtitles
             if (g_telopPendingValid && (now - g_telopPendingTick) >= 20) {
                 lstrcpynW(out, g_telopPendingMsg, 1900);
                 g_telopPendingValid = false;
                 doSpeak = out[0] != 0;
+            }
+            // Credits roll: emit reconstructed lines in visual order, without
+            // interrupting the previous line (nonInterrupt=true queues them).
+            if (!doSpeak && g_creditActive && !g_creditCancelled &&
+                (now - g_creditLastTick) >= 250) {
+                if (g_creditPendingJob[0]) CreditsFlushPendingJob();
+                if (g_creditRead < g_creditCount && now >= g_creditNextTick) {
+                    if (!g_creditStarted) {
+                        g_creditStarted = true;
+                        Log("CREDITS lines=%d", g_creditCount);
+                    }
+                    lstrcpynW(out, g_creditLines[g_creditRead].text, 1900);
+                    g_creditRead++;
+                    if (out[0]) {
+                        doSpeak = true;
+                        speakNonInterrupt = true;
+                        g_lastSpokenTick = 0; // credits lines may legitimately repeat
+                        g_creditNextTick = now + 80;
+                    }
+                }
             }
             // Tutorial / story messages (message_text, optionally prefixed with name_text)
             if (!doSpeak && g_msgPendingValid && (now - g_msgPendingTick) >= 130) {
@@ -2358,6 +2508,11 @@ void ReaderSetResultRank(const char* utf8) {
     LeaveCriticalSection(&g_speechCs);
 }
 
+void ReaderSetOrderTeamId(int team, int slot, int id) {
+    if (team < 0 || team > 1 || slot < 0 || slot > 2) return;
+    g_orderTeamId[team][slot] = id;
+}
+
 void ReaderSetBattleCaharaArg(int v) { g_lastBattleCaharaArg = v; }
 void ReaderSetBattleCaharaResult(int v) {
     int idx = g_lastBattleCaharaArg;
@@ -2373,4 +2528,11 @@ void ReaderSetScreenMenuVisible(bool open) {
         g_smOpenAnnounce = true;
         g_smOpenAnnounceTick = GetTickCount();
     }
+}
+
+void ReaderCancelSpeech() {
+    EnterCriticalSection(&g_speechCs);
+    g_creditCancelled = true;
+    g_creditPendingJob[0] = 0;
+    LeaveCriticalSection(&g_speechCs);
 }

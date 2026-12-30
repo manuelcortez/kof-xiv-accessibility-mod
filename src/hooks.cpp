@@ -145,22 +145,36 @@ static void HookTranslate(void* self, void* info) {
     // Read the translated result (WStringBuffer: +0 pText (wchar_t*), +8 length)
     uint8_t flags = 0;
     void* resBuf = nullptr;
+    wchar_t wr[1024];
+    wr[0] = 0;
+    bool haveRes = false;
     if (info && SafeMem((const char*)info + 0x18, &flags, 1) &&
         SafeMem((const char*)info + 0x08, &resBuf, sizeof(resBuf)) && resBuf) {
         const wchar_t* wdata = nullptr;
         if (SafeMem(resBuf, &wdata, sizeof(wdata)) && wdata) {
-            wchar_t wr[1024];
-            char r8[3072];
-            if (SafeReadWStr(wdata, wr, 1024)) {
-                WideToUtf8(wr, r8, sizeof(r8));
-                Sanitize(r8);
-                // Real localised translation: flag Translated set and result differs from key
-                // (works both for "$KEY" static fields and plain dynamic keys like NAME_KYO)
-                bool real = (flags & 1) && wk[0] && r8[0] && lstrcmpW(wk, wr) != 0;
-                if (real) Log("TR inst=\"%s\" key=\"%s\" -> \"%s\"", n8, k8, r8);
-                if (real) FeedReader(n8, wk, wr);
-            }
+            haveRes = SafeReadWStr(wdata, wr, 1024);
         }
+    }
+    // Credits (09_Credits.gfx, screen 16): the movie fills its rows with literal
+    // English text, so Translate() usually returns the key unchanged (and may
+    // leave the result buffer untouched). Capture the three credit field types
+    // regardless of the Translated flag and fall back to the key when needed.
+    bool creditsField = (g_curScreenId == 16) &&
+        (lstrcmpA(n8, "category_text") == 0 || lstrcmpA(n8, "job_text") == 0 ||
+         lstrcmpA(n8, "name_text") == 0);
+    if (creditsField && (!haveRes || !wr[0]) && wk[0]) {
+        lstrcpynW(wr, wk, 1024);
+        haveRes = true;
+    }
+    if (haveRes && wr[0]) {
+        char r8[3072];
+        WideToUtf8(wr, r8, sizeof(r8));
+        Sanitize(r8);
+        // Real localised translation: flag Translated set and result differs from key
+        // (works both for "$KEY" static fields and plain dynamic keys like NAME_KYO)
+        bool real = (flags & 1) && wk[0] && r8[0] && lstrcmpW(wk, wr) != 0;
+        if (real) Log("TR inst=\"%s\" key=\"%s\" -> \"%s\"", n8, k8, r8);
+        if (real || creditsField) FeedReader(n8, wk, wr);
     }
 }
 
@@ -273,6 +287,8 @@ static void LogGfxValue(const char* tag, unsigned idx, const uint8_t* p) {
 
 static char g_lastExiName[160] = { 0 };
 static int g_lastGameParamId = -1;
+static int g_lastGameParamArg1 = -1;
+static int g_lastGameParamArg2 = -1;
 static DWORD g_smLastVisQuery = 0;
 static bool QueryScreenMenuOpen(void* wrapper);
 
@@ -313,10 +329,16 @@ static void HookExi(void* self, void* movie, const char* name, const void* args,
     if (!SafeReadStr(name, n, sizeof(n))) n[0] = 0;
     lstrcpynA(g_lastExiName, n, 160);
     if (lstrcmpA(n, "GetGameParam") == 0 && args && nargs >= 1) {
-        int id = -1;
+        int id = -1, a1 = -1, a2 = -1;
         if (ReadGfxIntArg(args, 0, &id)) g_lastGameParamId = id;
+        if (nargs >= 2) ReadGfxIntArg(args, 1, &a1);
+        if (nargs >= 3) ReadGfxIntArg(args, 2, &a2);
+        g_lastGameParamArg1 = a1;
+        g_lastGameParamArg2 = a2;
     } else {
         g_lastGameParamId = -1;
+        g_lastGameParamArg1 = -1;
+        g_lastGameParamArg2 = -1;
     }
     {
         static char lastExiLog[128] = { 0 };
@@ -381,6 +403,15 @@ static void HookSetRet(void* self, const void* val) {
             h[0], h[1], h[2], h[3], h[4], h[5]);
         LogGfxValue("RET", 0, (const uint8_t*)val);
         if (lstrcmpA(g_lastExiName, "GetGameParam") == 0) {
+            if (g_lastGameParamId == 4 && g_lastGameParamArg1 >= 0 && g_lastGameParamArg1 <= 1 &&
+                g_lastGameParamArg2 >= 0 && g_lastGameParamArg2 <= 2) {
+                uint32_t tv = 0; int32_t iv = 0;
+                if (SafeMem((const uint8_t*)val + 0x18, &tv, 4) &&
+                    ((tv & 0x1F) == 3 || (tv & 0x1F) == 4) &&
+                    SafeMem((const uint8_t*)val + 0x20, &iv, 4)) {
+                    ReaderSetOrderTeamId(g_lastGameParamArg1, g_lastGameParamArg2, (int)iv);
+                }
+            }
             char ls[64];
             if (ReadGfxStrValue(val, ls, sizeof(ls))) {
                 if (g_lastGameParamId == 0x19 && ls[0]) ReaderSetResultRank(ls);
@@ -474,8 +505,8 @@ static void HookInvoke(void* self, const char* name, void* result, const void* a
             if (isTelop || lstrcmpA(n, "_root.SetSystemMessage") == 0) {
                 wchar_t clean[1024];
                 if (ReadGfxStrArg(args, 0, raw, 1024)) {
-                    if (isTelop && raw[0] == L'$') {
-                        // Translation key: wait for the telop_text TR with the localized text.
+                    if (isTelop && LooksLikeTranslationKey(raw)) {
+                        // Translation key (with or without leading '$'): wait for telop_text TR.
                     } else {
                         CleanText(raw, clean, 1024);
                         if (clean[0]) Speak(clean, true, true);
