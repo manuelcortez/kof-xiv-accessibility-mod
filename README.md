@@ -84,8 +84,15 @@ The log is written to `kofxiv_a11y.log` next to the executable.
 Requires Windows x64, Visual Studio Build Tools with C++ x64 tools (`vcvars64.bat`), LLVM/Clang
 (`clang-cl` and `lld-link`) in `PATH` or `C:\Program Files\LLVM\bin`, and PowerShell 5+.
 
-Put the Tolk x64 DLLs in `stage\` (`Tolk.dll`, `nvdaControllerClient64.dll`, `SAAPI64.dll`,
-`ZDSRAPI_x64.dll`, `BoyCtrl-x64.dll`), then run:
+Download Tolk (both x64 and Win32 variants; the x64 DLLs are copied into `stage\`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\get_tolk.ps1
+```
+
+Use `-Version "v1.0.0+20240609"` to fetch the older tagged upstream build instead of `dev-latest`.
+You can also provide the Tolk x64 DLLs manually in `stage\` (`Tolk.dll`,
+`nvdaControllerClient64.dll`, `SAAPI64.dll`, `ZDSRAPI_x64.dll`, `BoyCtrl-x64.dll`). Then run:
 
 ```bat
 build.bat
@@ -114,7 +121,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 src/sdl2_proxy.cpp    SDL2 proxy + accessibility reader
 src/sdl2_proxy.def    Exports forwarded to SDL2_orig.dll
 build.bat             Build script (clang-cl + lld-link)
-scripts/              Developer install/uninstall/package scripts
+scripts/              Developer install/uninstall/package/get_tolk scripts
 licenses/             Third-party licenses (Tolk / NVDA)
 ```
 

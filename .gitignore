@@ -25,6 +25,9 @@ __pycache__/
 *.md
 !README.md
 
+# Downloaded third-party sources (scripts/get_tolk.ps1)
+vendor/
+
 # Release artifacts
 dist/
 *.zip
