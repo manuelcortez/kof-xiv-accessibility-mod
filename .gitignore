@@ -21,5 +21,10 @@ tools/
 *.bak_*
 __pycache__/
 
-# Work notes (kept local)
+# Work notes (kept local); keep public README
 *.md
+!README.md
+
+# Release artifacts
+dist/
+*.zip

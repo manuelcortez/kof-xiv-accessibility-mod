@@ -3,19 +3,19 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $game = (Resolve-Path $GameDir).Path
-if (Get-Process -Name kofxiv -ErrorAction SilentlyContinue) { throw "Cierra KOF XIV antes de desinstalar el mod." }
+if (Get-Process -Name kofxiv -ErrorAction SilentlyContinue) { throw "Close KOF XIV before uninstalling the mod." }
 
 $orig = Join-Path $game "SDL2_orig.dll"
 $sdl  = Join-Path $game "SDL2.dll"
 if (Test-Path $orig) {
     Remove-Item -LiteralPath $sdl -Force -ErrorAction SilentlyContinue
     Rename-Item -LiteralPath $orig -NewName "SDL2.dll"
-    Write-Host "SDL2.dll original restaurado."
+    Write-Host "Original SDL2.dll restored."
 } else {
-    Write-Host "No parece instalado (no existe SDL2_orig.dll)."
+    Write-Host "Not installed (SDL2_orig.dll not found)."
 }
 foreach ($f in @("Tolk.dll","nvdaControllerClient64.dll","SAAPI64.dll","ZDSRAPI_x64.dll","BoyCtrl-x64.dll")) {
     $p = Join-Path $game $f
-    if (Test-Path $p) { Remove-Item -LiteralPath $p -Force; Write-Host "Eliminado $f" }
+    if (Test-Path $p) { Remove-Item -LiteralPath $p -Force; Write-Host "Removed $f" }
 }
-Write-Host "Desinstalado (el log kofxiv_a11y.log se conserva)."
+Write-Host "Uninstalled (kofxiv_a11y.log is kept)."
