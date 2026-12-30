@@ -24,6 +24,7 @@ __pycache__/
 # Work notes (kept local); keep public README
 *.md
 !README.md
+!CHANGELOG.md
 
 # Downloaded third-party sources (scripts/get_tolk.ps1)
 vendor/

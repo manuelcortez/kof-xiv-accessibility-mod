@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install LLVM
+        shell: pwsh
+        run: choco install llvm --no-progress -y
+
+      - name: Download Tolk (x64 and Win32, stage x64)
+        shell: pwsh
+        run: ./scripts/get_tolk.ps1
+
+      - name: Build SDL2 proxy
+        shell: cmd
+        run: build.bat
+
+      - name: Package release zip
+        shell: pwsh
+        run: ./scripts/package.ps1 -Version "${{ github.ref_name }}"
+
+      - name: Extract changelog notes for this tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $lines = Get-Content CHANGELOG.md
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^##\s+\[?([^\]]+?)\]?(\s+-.*)?$') {
+                  $ver = $Matches[1].Trim()
+                  if ($ver -ieq $tag -or $ver -ieq ($tag -replace '^v','')) {
+                      $start = $i
+                      break
+                  }
+              }
+          }
+          if ($start -lt 0) {
+              throw "No CHANGELOG.md section found for tag '$tag'. Add a '## [$tag]' section before tagging."
+          }
+          $end = $lines.Count
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^##\s+') { $end = $i; break }
+          }
+          $body = ($lines[$start..($end - 1)] -join "`n").Trim()
+          if (-not $body) { throw "Empty changelog section for tag '$tag'." }
+          Set-Content -Path release_notes.md -Value $body -Encoding utf8
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release_notes.md
+          files: dist/kof-xiv-accessibility-mod-*.zip
+          fail_on_unmatched_files: true

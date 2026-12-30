@@ -48,23 +48,30 @@ Default Steam game folder:
 C:\Program Files (x86)\Steam\steamapps\common\THE KING OF FIGHTERS XIV
 ```
 
+Release ZIP contents:
+
+- `SDL2.dll` — the accessibility mod proxy.
+- Tolk x64 DLLs (`Tolk.dll`, `nvdaControllerClient64.dll`, `SAAPI64.dll`, `ZDSRAPI_x64.dll`,
+  `BoyCtrl-x64.dll`) for direct screen reader output (NVDA, JAWS, etc.). Without Tolk the mod
+  falls back to Windows SAPI5.
+- `README.md`, `LICENSE`, `CHANGELOG.md` and `licenses/`.
+
+Steps:
+
 1. Close THE KING OF FIGHTERS XIV.
 2. Open the game folder.
 3. Rename the existing `SDL2.dll` to `SDL2_orig.dll`.
-4. Copy the mod's `SDL2.dll` from the release into the game folder.
-5. Start the game.
-
-Screen reader support uses **Tolk**. If you want direct screen reader output, place the Tolk x64
-DLLs (`Tolk.dll`, `nvdaControllerClient64.dll`, `SAAPI64.dll`, `ZDSRAPI_x64.dll`,
-`BoyCtrl-x64.dll`) next to the game executable. Without Tolk the mod falls back to Windows SAPI5.
-On first launch the mod creates `kofxiv_a11y.ini` next to `kofxiv.exe`.
+4. Extract all files from the release ZIP into the game folder (overwrite if updating an existing
+   installation).
+5. Start the game. On first launch the mod creates `kofxiv_a11y.ini` next to `kofxiv.exe`.
 
 ### Uninstall
 
 1. Close the game.
-2. Delete the mod's `SDL2.dll` from the game folder.
+2. Delete `SDL2.dll`, `Tolk.dll`, `nvdaControllerClient64.dll`, `SAAPI64.dll`, `ZDSRAPI_x64.dll`,
+   `BoyCtrl-x64.dll` and any `LICENSE`/`README.md`/`CHANGELOG.md`/`licenses` copied from the ZIP.
 3. Rename `SDL2_orig.dll` back to `SDL2.dll`.
-4. Optionally delete `kofxiv_a11y.ini`, `kofxiv_a11y.log` and any Tolk DLLs you copied.
+4. Optionally delete `kofxiv_a11y.ini` and `kofxiv_a11y.log`.
 
 ## Configuration
 
@@ -109,11 +116,14 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1
 
 Both accept `-GameDir "..."`.
 
-To prepare the release binary (copies only `SDL2.dll` to `dist\`):
+To prepare the release ZIP locally (includes the mod DLL, Tolk x64 DLLs, docs and licenses):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -Version "v0.1.0"
 ```
+
+Releases are generated automatically by GitHub Actions when a `v*` tag is pushed, using the
+matching `## [tag]` section from `CHANGELOG.md` as release notes.
 
 ## Repository layout
 
@@ -121,8 +131,10 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 src/sdl2_proxy.cpp    SDL2 proxy + accessibility reader
 src/sdl2_proxy.def    Exports forwarded to SDL2_orig.dll
 build.bat             Build script (clang-cl + lld-link)
+.github/workflows/    GitHub Actions release workflow
 scripts/              Developer install/uninstall/package/get_tolk scripts
 licenses/             Third-party licenses (Tolk / NVDA)
+CHANGELOG.md          Release notes per version tag
 ```
 
 Game files (WAD, executable, extracted assets) and third-party binaries are not included in this
