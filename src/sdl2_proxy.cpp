@@ -357,6 +357,63 @@ static int g_outHead = 0, g_outTail = 0, g_outCount = 0;
 enum Lang { LANG_ES = 0, LANG_EN = 1 };
 static volatile LONG g_lang = LANG_EN;
 
+static const wchar_t* const kCharaNamesEs[58] = {
+    L"KYO KUSANAGI", L"BENIMARU NIKAIDO", L"GORO DAIMON", L"RYO SAKAZAKI",
+    L"ROBERT GARCIA", L"YURI SAKAZAKI", L"TERRY BOGARD", L"ANDY BOGARD",
+    L"JOE HIGASHI", L"LEONA HEIDERN", L"RALF JONES", L"CLARK STILL",
+    L"IORI YAGAMI", L"MATURE", L"VICE", L"K\u00b4",
+    L"KULA DIAMOND", L"MAXIMA", L"GEESE HOWARD", L"BILLY KANE",
+    L"HEIN", L"KING", L"MAI SHIRANUI", L"ALICE",
+    L"KIM", L"GANG-IL", L"LUONG", L"ATHENA ASAMIYA",
+    L"SIE KENSOU", L"CHIN GENTSAI", L"XANADU", L"CHANG KOEHAN",
+    L"CHOI BOUNGE", L"NAKORURU", L"MUIMUI", L"LOVE HEART",
+    L"RAMON", L"ANGEL", L"KING OF DINOSAURS", L"SHUN'EI",
+    L"TUNG FU RUE", L"MEITENKUN", L"ZARINA", L"BANDEIRAS HATTORI",
+    L"NELSON", L"SYLVIE PAULA PAULA", L"KUKRI", L"MIAN",
+    L"ANTONOV", L"VERSE", L"ROCK HOWARD", L"BLUE MARY",
+    L"RYUJI YAMAZAKI", L"VANESSA", L"OSWALD", L"HEIDERN",
+    L"WHIP", L"NAJD",
+};
+static const wchar_t* const kCharaNamesEn[58] = {
+    L"KYO KUSANAGI", L"BENIMARU NIKAIDO", L"GORO DAIMON", L"RYO SAKAZAKI",
+    L"ROBERT GARCIA", L"YURI SAKAZAKI", L"TERRY BOGARD", L"ANDY BOGARD",
+    L"JOE HIGASHI", L"LEONA HEIDERN", L"RALF JONES", L"CLARK STILL",
+    L"IORI YAGAMI", L"MATURE", L"VICE", L"K\u00b4",
+    L"KULA DIAMOND", L"MAXIMA", L"GEESE HOWARD", L"BILLY KANE",
+    L"HEIN", L"KING", L"MAI SHIRANUI", L"ALICE",
+    L"KIM", L"GANG-IL", L"LUONG", L"ATHENA ASAMIYA",
+    L"SIE KENSOU", L"CHIN GENTSAI", L"XANADU", L"CHANG KOEHAN",
+    L"CHOI BOUNGE", L"NAKORURU", L"MUIMUI", L"LOVE HEART",
+    L"RAMON", L"ANGEL", L"KING OF DINOSAURS", L"SHUN'EI",
+    L"TUNG FU RUE", L"MEITENKUN", L"ZARINA", L"BANDEIRAS HATTORI",
+    L"NELSON", L"SYLVIE PAULA PAULA", L"KUKRI", L"MIAN",
+    L"ANTONOV", L"VERSE", L"ROCK HOWARD", L"BLUE MARY",
+    L"RYUJI YAMAZAKI", L"VANESSA", L"OSWALD", L"HEIDERN",
+    L"WHIP", L"NAJD",
+};
+
+static uint32_t DecodeRankDword(uint32_t u) {
+    u ^= 0x7b48a35eu;
+    uint32_t v = ((u >> 14) ^ u) & 0xccccu;
+    u = (v << 14) ^ v ^ u;
+    v = ((u >> 7) ^ u) & 0x550055u;
+    u = (v << 7) ^ v ^ u;
+    return u;
+}
+
+static const wchar_t* CharaIdName(int id) {
+    if (id < 0 || id >= 58) return L"?";
+    return (g_lang == LANG_ES) ? kCharaNamesEs[id] : kCharaNamesEn[id];
+}
+
+static const wchar_t* RankLetter(int score) {
+    if (score > 299999) return L"SS";
+    if (score > 199999) return L"S";
+    if (score > 99999) return L"A";
+    if (score < 50000) return L"C";
+    return L"B";
+}
+
 enum MsgId {
     MSG_STARTUP_BANNER,
     MSG_STARTUP_UNSUPPORTED,
@@ -405,6 +462,9 @@ enum MsgId {
     MSG_CONTINUE_ASK,
     MSG_CONTINUE_TIME,
     MSG_CONTINUE_TIMEOUT,
+    MSG_RANK_ENTRY,
+    MSG_RANK_NONE,
+    MSG_SERVICE_MENU_NAME,
     MSG_COUNT
 };
 static const wchar_t* const kMsgEs[MSG_COUNT] = {
@@ -455,6 +515,9 @@ static const wchar_t* const kMsgEs[MSG_COUNT] = {
     L"\u00bfDeseas continuar? ",
     L". Cuenta atr\u00e1s: %d segundos.",
     L"Se acab\u00f3 el tiempo.",
+    L"%d. Rango %s. Equipo: %s, %s, %s. Puntuaci\u00f3n: %d.",
+    L"Sin registros.",
+    L"Men\u00fa de servicio",
 };
 static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L"KOF 14 accessibility mod loaded. Screen reader test.",
@@ -504,6 +567,9 @@ static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L"Do you want to continue? ",
     L". Countdown: %d seconds.",
     L"Time's up.",
+    L"%d. Rank %s. Team: %s, %s, %s. Score: %d.",
+    L"No records.",
+    L"Service menu",
 };
 
 static const wchar_t* Tr(MsgId id) {
@@ -820,6 +886,42 @@ static void ContinueReset() {
     g_continueSayTick = 0;
 }
 
+// Player Data > My Ranking (17_MyRanking.gfx, screen 27)
+static bool    g_myRankActive = false;
+static bool    g_myRankPending = false;
+static wchar_t g_myRankTitle[128] = { 0 };
+static wchar_t g_myRankTabKey[64] = { 0 };
+static wchar_t g_myRankTabName[64] = { 0 };
+static DWORD   g_myRankTick = 0;
+
+static void MyRankReset() {
+    g_myRankActive = false;
+    g_myRankPending = false;
+    g_myRankTitle[0] = 0;
+    g_myRankTabKey[0] = 0;
+    g_myRankTabName[0] = 0;
+    g_myRankTick = 0;
+}
+
+// Story Continue Service menu (STORY_CONTINUESERVICE, options _01.._05)
+struct ServiceEvt { wchar_t key[64]; wchar_t text[128]; };
+static bool    g_serviceActive = false;
+static bool    g_serviceFocused = false;
+static wchar_t g_serviceFocusKey[64] = { 0 };
+static ServiceEvt g_serviceEvt[10];
+static int     g_serviceEvtCount = 0;
+static DWORD   g_serviceEvtTick = 0;
+static bool    g_serviceEvtDirty = false;
+
+static void ServiceReset() {
+    g_serviceActive = false;
+    g_serviceFocused = false;
+    g_serviceFocusKey[0] = 0;
+    g_serviceEvtCount = 0;
+    g_serviceEvtTick = 0;
+    g_serviceEvtDirty = false;
+}
+
 // ScreenMenu (pause / tutorial / training screen menu) tracking
 struct SmEvt { wchar_t key[96]; wchar_t text[128]; };
 static DWORD   g_smIgnoreBlockUntil = 0;
@@ -953,6 +1055,18 @@ static bool IsHandicapOptionKey(const wchar_t* k) {
     return KeyIs(k, L"$MEMBER_HANDICAP_01") || KeyIs(k, L"$MEMBER_HANDICAP_02") ||
            KeyIs(k, L"$MEMBER_HANDICAP_03") || KeyIs(k, L"$MEMBER_HANDICAP_04") ||
            KeyIs(k, L"$MEMBER_HANDICAP_05");
+}
+
+static bool IsServiceOptionKey(const wchar_t* k) {
+    return KeyIs(k, L"$STORY_CONTINUESERVICE_01") || KeyIs(k, L"$STORY_CONTINUESERVICE_02") ||
+           KeyIs(k, L"$STORY_CONTINUESERVICE_03") || KeyIs(k, L"$STORY_CONTINUESERVICE_04") ||
+           KeyIs(k, L"$STORY_CONTINUESERVICE_05");
+}
+
+static bool IsMyRankTabKey(const wchar_t* k) {
+    return KeyIs(k, L"$PLAYERDATA_PLAYERRECORD_STORY") ||
+           KeyIs(k, L"$PLAYERDATA_CHARACTERRECORD_TIMEATTACK_S") ||
+           KeyIs(k, L"$PLAYERDATA_CHARACTERRECORD_SURVIVAL_S");
 }
 
 static bool SmIsLabelKey(const wchar_t* k) {
@@ -1631,6 +1745,56 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
     if (g_ctrlSelActive && isLabel) {
         g_ctrlSelActive = false;
         g_ctrlPending = false;
+    }
+
+    // --- Player Data: My Ranking ---
+    if (isTitleText && KeyIs(keyCopy, L"$PLAYERDATA_MYRANKING")) {
+        MyRankReset();
+        g_myRankActive = true;
+        lstrcpynW(g_myRankTitle, clean, 128);
+        g_myRankPending = true;
+        g_myRankTick = now;
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (g_curScreenId == 27 && IsMyRankTabKey(keyCopy) &&
+        (isDescField || lstrcmpA(inst, "textField_line") == 0)) {
+        if (lstrcmpA(inst, "textField_line") == 0) {
+            lstrcpynW(g_myRankTabKey, keyCopy, 64);
+            lstrcpynW(g_myRankTabName, clean, 64);
+            g_myRankActive = true;
+            g_myRankPending = true;
+            g_myRankTick = now;
+        }
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+
+    // --- Story Continue Service menu ---
+    if (isTitleText && (KeyIs(keyCopy, L"STORY_CONTINUESERVICE") || KeyIs(keyCopy, L"$STORY_CONTINUESERVICE"))) {
+        ContinueReset();
+        ServiceReset();
+        g_serviceActive = true;
+        g_serviceEvtTick = now;
+        g_serviceEvtDirty = true;
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (g_serviceActive && isDescField && IsServiceOptionKey(keyCopy)) {
+        if (g_serviceEvtCount < 10) {
+            ServiceEvt& e = g_serviceEvt[g_serviceEvtCount++];
+            lstrcpynW(e.key, keyCopy, 64);
+            lstrcpynW(e.text, clean, 128);
+            g_serviceEvtTick = now;
+            g_serviceEvtDirty = true;
+        }
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (g_serviceActive && isLabel &&
+        !KeyIs(keyCopy, L"STORY_CONTINUESERVICE") && !KeyIs(keyCopy, L"$STORY_CONTINUESERVICE")) {
+        g_serviceActive = false;
+        g_serviceEvtDirty = false;
     }
 
     // --- Story continue prompt ---
@@ -2846,8 +3010,7 @@ static void HookExi(void* self, void* movie, const char* name, const void* args,
                 EnterCriticalSection(&g_speechCs);
                 if (g_continueActive) {
                     if (g_continueRemaining > 1) g_continueRemaining--;
-                    g_continueSay = g_continueRemaining;
-                    g_continueSayTick = GetTickCount();
+                    // Countdown numbers are not spoken; only the prompt and timeout are.
                 }
                 LeaveCriticalSection(&g_speechCs);
             } else if (strstr(snd, "GAMEOVER")) {
@@ -3207,6 +3370,8 @@ static void OnScreenChanged(int screenId, DWORD now) {
     HandicapReset();
     ResultScoreReset();
     ContinueReset();
+    MyRankReset();
+    ServiceReset();
     // Dialogs belong to the screen that opened them.
     g_dialogActive = false; g_dialogCollect = false; g_dialogOpenPending = false;
     g_dialogOptCount = 0; g_dialogNavCount = 0;
@@ -3597,30 +3762,123 @@ static DWORD WINAPI InitThread(LPVOID) {
                     doSpeak = true;
                 }
             }
-            // Story continue countdown prompt and countdown numbers
+            // Player Data: My Ranking table
+            if (!doSpeak && g_curScreenId == 27 && g_myRankActive && g_myRankPending &&
+                (now - g_myRankTick) >= (DWORD)g_cfg.debounceMs) {
+                uintptr_t bb = 0;
+                bool haveBase = SafeMem((const void*)(g_base + 0xa97480), &bb, sizeof(bb)) && bb;
+                wchar_t sOut[2048];
+                sOut[0] = 0;
+                if (g_myRankTitle[0]) lstrcpynW(sOut, g_myRankTitle, 1900);
+                if (g_myRankTabName[0]) { OrderAppendSep(sOut); lstrcatW(sOut, g_myRankTabName); }
+                int rowsAdded = 0;
+                if (haveBase && KeyIs(g_myRankTabKey, L"$PLAYERDATA_PLAYERRECORD_STORY")) {
+                    uint8_t raw[8 * 16];
+                    if (SafeMem((const void*)(bb + 0x21a48c), raw, sizeof(raw))) {
+                        for (int i = 0; i < 5; i++) {
+                            const uint8_t* e = raw + i * 16;
+                            uint32_t w0, w1, w2, w3;
+                            memcpy(&w0, e + 0, 4); memcpy(&w1, e + 4, 4);
+                            memcpy(&w2, e + 8, 4); memcpy(&w3, e + 12, 4);
+                            int score = (int)DecodeRankDword(w3);
+                            if (score <= 0) continue;
+                            int c1 = (int)w0, c2 = (int)w1, c3 = (int)w2;
+                            wchar_t ent[512];
+                            wsprintfW(ent, Tr(MSG_RANK_ENTRY), i + 1, RankLetter(score),
+                                      CharaIdName(c1), CharaIdName(c2), CharaIdName(c3), score);
+                            OrderAppendSep(sOut);
+                            lstrcatW(sOut, ent);
+                            rowsAdded++;
+                        }
+                    }
+                } else if (haveBase && KeyIs(g_myRankTabKey, L"$PLAYERDATA_CHARACTERRECORD_TIMEATTACK_S")) {
+                    uint8_t raw[8 * 8];
+                    if (SafeMem((const void*)(bb + 0x21a54c), raw, sizeof(raw))) {
+                        for (int i = 0; i < 8; i++) {
+                            uint32_t w0, w1;
+                            memcpy(&w0, raw + i * 8, 4); memcpy(&w1, raw + i * 8 + 4, 4);
+                            uint32_t t = DecodeRankDword(w1);
+                            if (t > 0 && t < 3599999u) { rowsAdded = -100; break; } // records exist but not formatted yet
+                        }
+                    }
+                } else if (haveBase && KeyIs(g_myRankTabKey, L"$PLAYERDATA_CHARACTERRECORD_SURVIVAL_S")) {
+                    uint8_t raw[8 * 8];
+                    if (SafeMem((const void*)(bb + 0x21a50c), raw, sizeof(raw))) {
+                        for (int i = 0; i < 8; i++) {
+                            uint32_t w1;
+                            memcpy(&w1, raw + i * 8 + 4, 4);
+                            uint32_t sc = DecodeRankDword(w1);
+                            if (sc > 0) { rowsAdded = -100; break; }
+                        }
+                    }
+                }
+                if (rowsAdded == 0) {
+                    OrderAppendSep(sOut);
+                    lstrcatW(sOut, Tr(MSG_RANK_NONE));
+                } else if (rowsAdded < 0) {
+                    // Other tabs currently have no saved records in observed flow; if future records appear,
+                    // at least announce the tab so the screen is not silent.
+                }
+                if (sOut[0]) { lstrcpynW(out, sOut, 1900); doSpeak = true; }
+                g_myRankPending = false;
+            }
+            // Story continue prompt (wait for the translated instruction; no countdown numbers)
             if (!doSpeak && g_continuePromptPending && g_continueActive &&
-                (now - g_continueTick) >= 180) {
+                (g_continueInstr[0] || (now - g_continueTick) >= 1000)) {
                 wchar_t sOut[512];
                 sOut[0] = 0;
                 lstrcpynW(sOut, Tr(MSG_CONTINUE_ASK), 512);
                 if (g_continueInstr[0]) lstrcatW(sOut, g_continueInstr);
-                wchar_t tail[128];
-                wsprintfW(tail, Tr(MSG_CONTINUE_TIME), g_continueRemaining);
-                lstrcatW(sOut, tail);
                 lstrcpynW(out, sOut, 1900);
                 doSpeak = true;
                 g_continuePromptPending = false;
                 g_continuePromptSpoken = true;
             }
-            if (!doSpeak && g_continueSay != -1 &&
-                (now - g_continueSayTick) >= 80) {
-                if (g_continueSay == -2) {
-                    lstrcpynW(out, Tr(MSG_CONTINUE_TIMEOUT), 1900);
-                } else if (g_continueSay > 0) {
-                    wsprintfW(out, L"%d", g_continueSay);
-                }
+            if (!doSpeak && g_continueSay == -2 && (now - g_continueSayTick) >= 80) {
+                lstrcpynW(out, Tr(MSG_CONTINUE_TIMEOUT), 1900);
                 g_continueSay = -1;
-                if (out[0]) doSpeak = true;
+                doSpeak = true;
+            }
+            // Story Continue Service menu: title + focused option
+            if (!doSpeak && g_serviceActive && g_serviceEvtDirty &&
+                (now - g_serviceEvtTick) >= (DWORD)g_cfg.debounceMs) {
+                int n = g_serviceEvtCount;
+                const wchar_t* newLabel = nullptr;
+                wchar_t newKey[64] = { 0 };
+                bool first = !g_serviceFocused;
+                if (first) {
+                    int pick = -1;
+                    for (int i = 0; i < n; i++)
+                        if (KeyIs(g_serviceEvt[i].key, L"$STORY_CONTINUESERVICE_01")) { pick = i; break; }
+                    if (pick < 0 && n > 0) pick = 0;
+                    if (pick >= 0) {
+                        newLabel = g_serviceEvt[pick].text;
+                        lstrcpynW(newKey, g_serviceEvt[pick].key, 64);
+                    }
+                    g_serviceFocused = true;
+                } else if (n > 0) {
+                    for (int i = 0; i < n; i++) {
+                        if (!KeyIs(g_serviceEvt[i].key, g_serviceFocusKey)) {
+                            newLabel = g_serviceEvt[i].text;
+                            lstrcpynW(newKey, g_serviceEvt[i].key, 64);
+                        }
+                    }
+                }
+                if (newLabel && newLabel[0]) {
+                    lstrcpynW(g_serviceFocusKey, newKey, 64);
+                    if (first) {
+                        wchar_t sOut[512];
+                        lstrcpynW(sOut, Tr(MSG_SERVICE_MENU_NAME), 512);
+                        lstrcatW(sOut, L". ");
+                        lstrcatW(sOut, newLabel);
+                        lstrcpynW(out, sOut, 1900);
+                    } else {
+                        lstrcpynW(out, newLabel, 1900);
+                    }
+                    doSpeak = true;
+                }
+                g_serviceEvtCount = 0;
+                g_serviceEvtDirty = false;
             }
             // Story result score summary: labels + values from result struct / rank
             if (!doSpeak && g_curScreenId == 14 && g_resScoreDirty && !g_resScoreAnnounced &&
