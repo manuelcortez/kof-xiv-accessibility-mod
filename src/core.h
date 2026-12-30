@@ -23,6 +23,7 @@ extern volatile LONG g_curScreenId;
 void JoinPath(wchar_t* out, int cch, const wchar_t* dir, const wchar_t* suffix);
 void WideToUtf8(const wchar_t* w, char* out, int outSize);
 void Log(const char* fmt, ...);
+int FormatString(char* out, int cap, const char* fmt, ...);
 const char* Hex64(char* out, uintptr_t v);
 bool SafeMem(const void* p, void* out, size_t len);
 bool SafeReadStr(const char* p, char* out, int outMax);

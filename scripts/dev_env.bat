@@ -1,0 +1,20 @@
+@echo off
+if defined VCINSTALLDIR if exist "%VCINSTALLDIR%Auxiliary\Build\vcvars64.bat" set "VCVARS=%VCINSTALLDIR%Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS (
+  set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+  if exist "%VSWHERE%" (
+    for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+  )
+)
+if not defined VCVARS if defined VSDIR set "VCVARS=%VSDIR%\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS if exist "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS (
+  echo FAILED: vcvars64.bat from Visual Studio was not found.
+  exit /b 1
+)
+call "%VCVARS%" >nul
+if errorlevel 1 (echo vcvars64 failed & exit /b 1)
+where clang-cl >nul 2>&1
+if errorlevel 1 if exist "C:\Program Files\LLVM\bin\clang-cl.exe" set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+where clang-cl >nul 2>&1 || (echo FAILED: clang-cl not found in PATH ^(install LLVM^). & exit /b 1)
+exit /b 0

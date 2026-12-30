@@ -107,6 +107,12 @@ build.bat
 
 This generates `build\SDL2.dll` and copies it to `stage\SDL2.dll`.
 
+Run unit tests (pure helpers: formatting, text cleanup, ranking decode/rank, key helpers, safe readers):
+
+```bat
+test.bat
+```
+
 Developer install/uninstall scripts (not intended for end users):
 
 ```powershell
@@ -128,9 +134,17 @@ matching `## [tag]` section from `CHANGELOG.md` as release notes.
 ## Repository layout
 
 ```
-src/sdl2_proxy.cpp    SDL2 proxy + accessibility reader
+src/sdl2_proxy.cpp    DLL entry point, SDL2 proxy exports and worker loop
+src/core.*            Win32 helpers, logging, safe memory access and shared state
+src/config.*          INI configuration
+src/text.*            i18n, character names, text cleanup and rank helpers
+src/speech.*          Tolk/SAPI output queue
+src/readers.*         Per-screen accessibility readers and speech assembly
+src/hooks.*           Game version check, Scaleform hooks and maintenance
 src/sdl2_proxy.def    Exports forwarded to SDL2_orig.dll
+tests/                Unit tests
 build.bat             Build script (clang-cl + lld-link)
+test.bat              Unit test build + runner
 .github/workflows/    GitHub Actions release workflow
 scripts/              Developer install/uninstall/package/get_tolk scripts
 licenses/             Third-party licenses (Tolk / NVDA)

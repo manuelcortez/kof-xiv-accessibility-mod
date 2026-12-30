@@ -48,8 +48,8 @@ static void AppendFmt(char*& p, char* end, const char* fmt, va_list ap) {
         if (*fmt != '%') { *p++ = *fmt++; continue; }
         fmt++;
         if (*fmt == '%') { AppendCh(p, end, '%'); fmt++; continue; }
-        char pad = ' '; int width = 0; int zero = 0;
-        if (*fmt == '0') { zero = 1; pad = '0'; fmt++; }
+        char pad = ' '; int width = 0;
+        if (*fmt == '0') { pad = '0'; fmt++; }
         while (*fmt >= '0' && *fmt <= '9') { width = width * 10 + (*fmt - '0'); fmt++; if (width > 30) width = 30; }
         while (*fmt == 'l' || *fmt == 'h' || *fmt == 'I' || *fmt == '6' || *fmt == '4') fmt++;
         char spec = *fmt ? *fmt++ : 0;
@@ -101,6 +101,18 @@ static void Log(const char* fmt, ...) {
     DWORD written = 0;
     WriteFile(g_logHandle, buf, (DWORD)(p - buf), &written, nullptr);
     LeaveCriticalSection(&g_logCs);
+}
+
+int FormatString(char* out, int cap, const char* fmt, ...) {
+    if (!out || cap <= 0) return 0;
+    char* p = out;
+    char* end = out + cap - 1;
+    va_list ap;
+    va_start(ap, fmt);
+    AppendFmt(p, end, fmt, ap);
+    va_end(ap);
+    if (p <= end) *p = 0;
+    return (int)(p - out);
 }
 
 static const char* Hex64(char* out, uintptr_t v) {
