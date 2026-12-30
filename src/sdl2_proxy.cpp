@@ -555,6 +555,32 @@ static const wchar_t* DescGet(const wchar_t* key) {
     return nullptr;
 }
 
+// Options screen tabs/state (18_Option.gfx, screen 35)
+static wchar_t g_optTabName[64] = { 0 };
+static wchar_t g_optTabKey[64] = { 0 };
+static DWORD   g_optTabTick = 0;
+static bool    g_optTabPending = false;
+static DWORD   g_optHiddenUntil = 0;
+
+static void OptReset() {
+    g_optTabName[0] = 0;
+    g_optTabKey[0] = 0;
+    g_optTabTick = 0;
+    g_optTabPending = false;
+    g_optHiddenUntil = 0;
+}
+
+static void OptPrependTab(wchar_t* out, int cap, DWORD now) {
+    if (!out || !out[0] || !g_optTabPending || !g_optTabName[0]) return;
+    if ((now - g_optTabTick) > 1500) { g_optTabPending = false; return; }
+    wchar_t tmp[2048];
+    lstrcpynW(tmp, g_optTabName, 512);
+    lstrcatW(tmp, L". ");
+    lstrcatW(tmp, out);
+    lstrcpynW(out, tmp, cap);
+    g_optTabPending = false;
+}
+
 // Dialogs
 static bool    g_dialogActive = false;
 static bool    g_dialogCollect = false;
@@ -786,6 +812,12 @@ static bool KeyContains(const wchar_t* s, const wchar_t* sub) {
         if (i == n) return true;
     }
     return false;
+}
+
+static bool IsOptionTabKey(const wchar_t* k) {
+    return KeyIs(k, L"$OPTION_SYSTEM_TAB") || KeyIs(k, L"$OPTION_GAME_TAB") ||
+           KeyIs(k, L"$OPTION_SOUND_TAB") || KeyIs(k, L"$OPTION_DISPLAY_TAB") ||
+           KeyIs(k, L"$OPTION_GRAPHICS_TAB") || KeyIs(k, L"PAUSE_BUTTONCONFIG_S");
 }
 
 static bool SmIsLabelKey(const wchar_t* k) {
@@ -1421,7 +1453,10 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
     if (!clean[0]) return;
     bool isTitleMain = (lstrcmpA(inst, "title") == 0);
     bool isTitleText = (lstrcmpA(inst, "title_text") == 0);
-    bool isValue     = (lstrcmpA(inst, "content_text") == 0);
+    wchar_t keyCopy[128] = { 0 };
+    if (keyW) lstrcpynW(keyCopy, keyW, 128);
+    bool isPercentValue = isTitleText && KeyContains(keyCopy, L"$RESULT_COMMON_SCORE_PERCENT");
+    bool isValue     = (lstrcmpA(inst, "content_text") == 0) || isPercentValue;
     bool isDescField = (lstrcmpA(inst, "textField") == 0);
     bool isDescText  = (lstrcmpA(inst, "text") == 0);
     bool isInfoText  = (lstrcmpA(inst, "info") == 0);
@@ -1429,9 +1464,7 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
     bool isCommandText = (lstrcmpA(inst, "command_text") == 0);
     bool isNameText  = (lstrcmpA(inst, "name_text") == 0);
     bool isFieldTitle = (lstrcmpA(inst, "textFieldTitle") == 0);
-    bool isLabel = isTitleMain || isTitleText;
-    wchar_t keyCopy[128] = { 0 };
-    if (keyW) lstrcpynW(keyCopy, keyW, 128);
+    bool isLabel = (isTitleMain || isTitleText) && !isPercentValue;
 
     DWORD now = GetTickCount();
     EnterCriticalSection(&g_speechCs);
@@ -1705,8 +1738,36 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
         }
     }
 
+    // --- Options tab header (textField / textField_line) ---
+    if ((isDescField || lstrcmpA(inst, "textField_line") == 0) && IsOptionTabKey(keyCopy)) {
+        if (lstrcmpA(inst, "textField_line") == 0) {
+            lstrcpynW(g_optTabKey, keyCopy, 64);
+            lstrcpynW(g_optTabName, clean, 64);
+            g_optTabTick = now;
+            g_optTabPending = true;
+            // Start a fresh row state for the new tab.
+            g_curLabel[0] = 0; g_curLabelKey[0] = 0;
+            g_curValue[0] = 0; g_curDesc[0] = 0;
+            g_curHasValue = false; g_curHasDesc = false;
+            g_lastLabelKind = 0; g_lastLabelTick = 0;
+            g_dirty = false; g_dirtyTick = 0;
+            g_batchMode = false; g_candValid = false;
+            g_burstCount = 0; g_burstStart = now;
+            g_suppressUntil = 0; g_lastBatchEventTick = now;
+            if (!KeyIs(keyCopy, L"PAUSE_BUTTONCONFIG_S")) g_uiMode = UI_NONE;
+        }
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+
     // --- Options > Control tab rows (textField instances) ---
     if (isDescField && (IsControlRowKey(keyCopy) || IsControlValueKey(keyCopy))) {
+        if (!KeyIs(g_optTabKey, L"PAUSE_BUTTONCONFIG_S")) {
+            // Hidden preload of the Control tab while another tab is active.
+            g_optHiddenUntil = now + 120;
+            LeaveCriticalSection(&g_speechCs);
+            return;
+        }
         g_dialogActive = false;
         SmClose();
         if (g_uiMode != UI_CONTROL) {
@@ -1811,7 +1872,24 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
         LeaveCriticalSection(&g_speechCs);
         return;
     }
-    if (isDescField && KeyIs(keyCopy, L"$OPTION_DEFAULT")) {
+    // --- Options standalone action rows: Apply / Restore defaults ---
+    if (isDescField && (KeyIs(keyCopy, L"$OPTION_DEFAULT") || KeyIs(keyCopy, L"$OPTION_APPLY"))) {
+        if (now < g_optHiddenUntil) {
+            LeaveCriticalSection(&g_speechCs);
+            return;
+        }
+        g_dialogActive = false;
+        SmClose();
+        lstrcpynW(g_curLabel, clean, 512);
+        lstrcpynW(g_curLabelKey, keyCopy, 128);
+        g_curValue[0] = 0; g_curHasValue = false;
+        g_curDesc[0] = 0; g_curHasDesc = false;
+        g_lastLabelKind = 1;
+        g_lastLabelTick = now;
+        if (!g_batchMode) {
+            g_dirty = true;
+            g_dirtyTick = now;
+        }
         LeaveCriticalSection(&g_speechCs);
         return;
     }
@@ -2818,6 +2896,7 @@ static void OnScreenChanged(int screenId, DWORD now) {
     SmClose();
     OrderReset();
     CustomReset();
+    OptReset();
     // Dialogs belong to the screen that opened them.
     g_dialogActive = false; g_dialogCollect = false; g_dialogOpenPending = false;
     g_dialogOptCount = 0; g_dialogNavCount = 0;
@@ -3317,6 +3396,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                         const wchar_t* d = DescGet(g_candKey);
                         if (d && d[0]) { lstrcatW(out, L". "); lstrcatW(out, d); }
                         doSpeak = true;
+                        OptPrependTab(out, 1900, now);
                         // candidate becomes the current row for later value changes
                         lstrcpynW(g_curLabel, g_candLabel, 512);
                         lstrcpynW(g_curLabelKey, g_candKey, 128);
@@ -3336,6 +3416,7 @@ static DWORD WINAPI InitThread(LPVOID) {
                     if (g_curHasValue && g_curValue[0]) { lstrcatW(out, L". "); lstrcatW(out, g_curValue); }
                     if (g_curHasDesc && g_curDesc[0]) { lstrcatW(out, L". "); lstrcatW(out, g_curDesc); }
                     doSpeak = true;
+                    OptPrependTab(out, 1900, now);
                 }
                 g_dirty = false;
             }
