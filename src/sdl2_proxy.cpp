@@ -1499,6 +1499,11 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
         g_customActive = false;
         g_customPending = false;
     }
+    if (g_customActive && isDescField &&
+        (KeyStarts(keyCopy, L"FULLNAME_") || KeyStarts(keyCopy, L"NAME_"))) {
+        g_customActive = false;
+        g_customPending = false;
+    }
 
     // --- Order select screen (04_OrderSelect.gfx) ---
     // The movie translates all six roster names as name_text at load. Do not treat them as a
@@ -2454,6 +2459,17 @@ static void HookExi(void* self, void* movie, const char* name, const void* args,
         }
     }
     if (lstrcmpA(n, "GetSerializedBindings") == 0) DumpBindings("GSB");
+    if (lstrcmpA(n, "SetMyBustupCharacterNo") == 0 && g_curScreenId == 11) {
+        // Entering the customization screen for a character. For the 2nd/3rd member the game
+        // does not re-translate the static color/clothing labels, so restart the announcement
+        // from the remembered titles/current values.
+        EnterCriticalSection(&g_speechCs);
+        g_customActive = true;
+        g_customPending = true;
+        g_customAnnounced = false;
+        g_customTick = GetTickCount();
+        LeaveCriticalSection(&g_speechCs);
+    }
     if (lstrcmpA(n, "SetTeamOrder") == 0 && args && nargs >= 4 && g_curScreenId == 12) {
         int vals[4] = { -1, -1, -1, -1 };
         for (int i = 0; i < 4; i++) if (!ReadGfxIntArg(args, i, &vals[i])) vals[i] = -1;
