@@ -748,6 +748,27 @@ static void ResMenuReset() {
     g_resEvtDirty = false;
 }
 
+// Versus Handicap selection ($MEMBER_HANDICAP, textField options _01.._05)
+struct HandicapEvt { wchar_t key[64]; wchar_t text[128]; };
+static bool    g_handicapActive = false;
+static bool    g_handicapFocused = false;
+static wchar_t g_handicapTitle[128] = { 0 };
+static wchar_t g_handicapFocusKey[64] = { 0 };
+static HandicapEvt g_handicapEvt[8];
+static int     g_handicapEvtCount = 0;
+static DWORD   g_handicapEvtTick = 0;
+static bool    g_handicapEvtDirty = false;
+
+static void HandicapReset() {
+    g_handicapActive = false;
+    g_handicapFocused = false;
+    g_handicapTitle[0] = 0;
+    g_handicapFocusKey[0] = 0;
+    g_handicapEvtCount = 0;
+    g_handicapEvtTick = 0;
+    g_handicapEvtDirty = false;
+}
+
 // ScreenMenu (pause / tutorial / training screen menu) tracking
 struct SmEvt { wchar_t key[96]; wchar_t text[128]; };
 static DWORD   g_smIgnoreBlockUntil = 0;
@@ -875,6 +896,12 @@ static bool IsResultMenuKey(const wchar_t* k) {
            KeyIs(k, L"$RESULTMENU_PLAY") || KeyIs(k, L"$RESULTMENU_PLAYER1") ||
            KeyIs(k, L"$RESULTMENU_REPLAYDATA") || KeyIs(k, L"$PAUSE_MEMBERSELECT") ||
            KeyIs(k, L"$PAUSE_MAINMENU") || KeyIs(k, L"$PAUSE_ROOMBACK");
+}
+
+static bool IsHandicapOptionKey(const wchar_t* k) {
+    return KeyIs(k, L"$MEMBER_HANDICAP_01") || KeyIs(k, L"$MEMBER_HANDICAP_02") ||
+           KeyIs(k, L"$MEMBER_HANDICAP_03") || KeyIs(k, L"$MEMBER_HANDICAP_04") ||
+           KeyIs(k, L"$MEMBER_HANDICAP_05");
 }
 
 static bool SmIsLabelKey(const wchar_t* k) {
@@ -1567,6 +1594,32 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
         }
         LeaveCriticalSection(&g_speechCs);
         return;
+    }
+
+    // --- Versus Handicap selection ---
+    if (isTitleText && KeyIs(keyCopy, L"$MEMBER_HANDICAP")) {
+        HandicapReset();
+        g_handicapActive = true;
+        lstrcpynW(g_handicapTitle, clean, 128);
+        g_handicapEvtTick = now;
+        g_handicapEvtDirty = true;
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (g_handicapActive && isDescField && IsHandicapOptionKey(keyCopy)) {
+        if (g_handicapEvtCount < 8) {
+            HandicapEvt& e = g_handicapEvt[g_handicapEvtCount++];
+            lstrcpynW(e.key, keyCopy, 64);
+            lstrcpynW(e.text, clean, 128);
+            g_handicapEvtTick = now;
+            g_handicapEvtDirty = true;
+        }
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (g_handicapActive && isLabel) {
+        g_handicapActive = false;
+        g_handicapEvtDirty = false;
     }
 
     // --- Customization: color + clothing selection ---
@@ -3029,6 +3082,7 @@ static void OnScreenChanged(int screenId, DWORD now) {
     OptReset();
     CtrlSelReset();
     ResMenuReset();
+    HandicapReset();
     // Dialogs belong to the screen that opened them.
     g_dialogActive = false; g_dialogCollect = false; g_dialogOpenPending = false;
     g_dialogOptCount = 0; g_dialogNavCount = 0;
@@ -3472,6 +3526,47 @@ static DWORD WINAPI InitThread(LPVOID) {
                 }
                 g_resEvtCount = 0;
                 g_resEvtDirty = false;
+            }
+            // Versus Handicap selection: title + initial/default option, then focused option changes
+            if (!doSpeak && g_handicapActive && g_handicapEvtDirty &&
+                (now - g_handicapEvtTick) >= (DWORD)g_cfg.debounceMs) {
+                int n = g_handicapEvtCount;
+                const wchar_t* newLabel = nullptr;
+                wchar_t newKey[64] = { 0 };
+                bool first = !g_handicapFocused;
+                if (first) {
+                    int pick = -1;
+                    for (int i = 0; i < n; i++)
+                        if (KeyIs(g_handicapEvt[i].key, L"$MEMBER_HANDICAP_03")) { pick = i; break; }
+                    if (pick < 0 && n > 0) pick = n / 2;
+                    if (pick >= 0) {
+                        newLabel = g_handicapEvt[pick].text;
+                        lstrcpynW(newKey, g_handicapEvt[pick].key, 64);
+                    }
+                    g_handicapFocused = true;
+                } else if (n > 0) {
+                    for (int i = 0; i < n; i++) {
+                        if (!KeyIs(g_handicapEvt[i].key, g_handicapFocusKey)) {
+                            newLabel = g_handicapEvt[i].text;
+                            lstrcpynW(newKey, g_handicapEvt[i].key, 64);
+                        }
+                    }
+                }
+                if (newLabel && newLabel[0]) {
+                    lstrcpynW(g_handicapFocusKey, newKey, 64);
+                    if (first && g_handicapTitle[0]) {
+                        wchar_t sOut[512];
+                        lstrcpynW(sOut, g_handicapTitle, 512);
+                        lstrcatW(sOut, L". ");
+                        lstrcatW(sOut, newLabel);
+                        lstrcpynW(out, sOut, 1900);
+                    } else {
+                        lstrcpynW(out, newLabel, 1900);
+                    }
+                    doSpeak = true;
+                }
+                g_handicapEvtCount = 0;
+                g_handicapEvtDirty = false;
             }
             // ScreenMenu preloaded hidden (e.g. at battle start): keep parsed state, stop watching.
             if (g_smOpen && !g_smVisible && !g_smEvtDirty && g_smPreloaded &&
