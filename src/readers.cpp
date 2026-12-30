@@ -2,6 +2,7 @@
 #include "config.h"
 #include "text.h"
 #include "speech.h"
+#include "gallery_data.h"
 
 // ---- Menu reader state (Phase 3) -------------------------------------------
 static wchar_t g_curLabel[512] = { 0 };
@@ -296,6 +297,605 @@ static void CreditsFeed(const char* inst, const wchar_t* text, DWORD now) {
             CreditsAddLine(text);
         }
     }
+}
+
+// ---- Gallery (11_Gallery.gfx, screen 18) ----------------------------------
+// The movie populates all visible thumbnails at once and re-translates hidden
+// fields when frames change, so raw title_text event order is noisy. We mirror
+// the grid state from keyboard input + ClearGalleryNew arguments, capture lock
+// states from GetGalleryLock and cache translated item strings by key.
+static const int kGalItemNum[4][4] = {
+    { 88, 19, 257, 71 }, { 29, 0, 0, 0 }, { 58, 3, 42, 0 }, { 10, 0, 0, 0 }
+};
+static const int kGalCatePageNum[4][4] = {
+    { 5, 1, 13, 3 }, { 2, 0, 0, 0 }, { 3, 1, 3, 0 }, { 1, 0, 0, 0 }
+};
+static const int kGalPageNum[4] = { 22, 2, 7, 1 };
+#define GAL_LOCK_MAX 700
+static uint8_t g_galLocked[GAL_LOCK_MAX];
+
+struct GalleryText { wchar_t key[256]; wchar_t text[512]; };
+static GalleryText g_galTexts[192];
+static int g_galTextCount = 0;
+
+static bool g_galActive = false;
+static bool g_galSystemModal = false;
+static bool g_galSoundActive = false;
+static bool g_galFullscreen = false;
+static bool g_galMovieActive = false;
+static bool g_galPageBusy = false;
+static DWORD g_galPageBusyUntil = 0;
+static int g_galTabId = 0, g_galCateId = 0, g_galPageIdx = 0, g_galPos = 0, g_galNextPos = 0;
+static int g_galMinPos = 0, g_galMaxPos = 19;
+static int g_galPosHist[4] = { 0, 0, 0, 0 };
+static int g_galCateHist[4] = { 0, 0, 0, 0 };
+static int g_galPageHist[4] = { 0, 0, 0, 0 };
+static wchar_t g_galTab[128] = { 0 };
+static wchar_t g_galCategory[128] = { 0 };
+static wchar_t g_galPage[32] = { 0 };
+static wchar_t g_galPages[32] = { 0 };
+static wchar_t g_galModeMsg[512] = { 0 };
+static bool g_galModeDirty = false;
+static wchar_t g_galSoundBanner[256] = { 0 };
+static wchar_t g_galSoundName[128] = { 0 };
+static wchar_t g_galSoundLastBanner[256] = { 0 };
+static bool g_galSoundDirty = false;
+static bool g_galFocusDirty = false;
+static bool g_galPageAnnounce = false;
+static DWORD g_galEvtTick = 0;
+
+// Pending translated system message (OpenSystemMessage / SetSystemMessage with a $KEY)
+static wchar_t g_sysMsgKey[1024] = { 0 };
+static wchar_t g_sysMsgText[1600] = { 0 };
+static wchar_t g_sysMsgOpts[256] = { 0 };
+static bool g_sysMsgTextPending = false;
+static DWORD g_sysMsgTextTick = 0;
+static bool g_sysMsgOpen = false;
+static bool g_sysOptSeen[3] = { false, false, false };
+
+static void GalleryNormalize(wchar_t* s) {
+    if (!s) return;
+    for (wchar_t* p = s; *p; p++) {
+        if (*p == 0x3000 || *p == 0x00A0) *p = L' ';
+    }
+    wchar_t* start = s;
+    while (*start == L' ') start++;
+    if (start != s) {
+        wchar_t* d = s;
+        while (*start) *d++ = *start++;
+        *d = 0;
+    }
+    int n = lstrlenW(s);
+    while (n > 0 && s[n - 1] == L' ') s[--n] = 0;
+}
+
+static void GalleryCopyNormalized(wchar_t* dst, int cap, const wchar_t* src) {
+    if (!dst || cap <= 0) return;
+    dst[0] = 0;
+    if (!src) return;
+    lstrcpynW(dst, src, cap);
+    GalleryNormalize(dst);
+}
+
+static bool GalleryTabKey(const wchar_t* key) {
+    return KeyIs(key, L"$GALLERY_TAB_ITEM") || KeyIs(key, L"$GALLERY_TAB_MOVIE") ||
+           KeyIs(key, L"$GALLERY_TAB_SOUND") || KeyIs(key, L"$GALLERY_TAB_ARTWORK");
+}
+
+static bool GalleryCategoryKey(const wchar_t* key) {
+    return KeyStarts(key, L"$GALLERY_CATEGORY_") || KeyStarts(key, L"$GALLERY_TAB_MOVIE");
+}
+
+static int GalleryPrevCatePages(int tab, int cate) {
+    int p = 0;
+    for (int i = 0; i < cate && i < 4; i++) p += kGalCatePageNum[tab][i];
+    return p;
+}
+
+static int GalleryPageLen(int tab, int cate) {
+    return ((tab == 2 && (cate == 0 || cate == 1)) || (tab == 0 && cate == 3)) ? 24 : 20;
+}
+
+static int GalleryLineNum(int tab, int cate) {
+    return GalleryPageLen(tab, cate) == 24 ? 6 : 4;
+}
+
+static int GalleryCateCount(int tab) {
+    int n = 0;
+    while (n < 4 && kGalItemNum[tab][n] > 0) n++;
+    return n;
+}
+
+static void GalleryBounds(int tab, int cate, int pageIdx, int* minp, int* maxp) {
+    int local = pageIdx - GalleryPrevCatePages(tab, cate);
+    if (local < 0) local = 0;
+    int len = GalleryPageLen(tab, cate);
+    int total = kGalItemNum[tab][cate];
+    int mn = local * len;
+    if (mn < 0) mn = 0;
+    if (mn > total - 1) mn = total > 0 ? total - 1 : 0;
+    int mx = mn + len - 1;
+    if (mx >= total) mx = total - 1;
+    if (mx < mn) mx = mn;
+    if (minp) *minp = mn;
+    if (maxp) *maxp = mx;
+}
+
+static int GalleryMemberSelectNo(int i) {
+    switch (i) {
+        case 9: return 10;
+        case 10: return 11;
+        case 11: return 9;
+        case 42: return 44;
+        case 43: return 42;
+        case 44: return 43;
+        default: return i;
+    }
+}
+
+static int GalleryItemId(int tab, int cate, int index) {
+    if (index < 0) return -1;
+    if (tab == 0) {
+        static const int base[4] = { 0, 88, 107, 364 };
+        if (cate < 0 || cate > 3) return -1;
+        return base[cate] + index;
+    }
+    if (tab == 1) return 450 + index;
+    if (tab == 2) {
+        if (cate == 0) {
+            if (index >= 50 && index <= 57) {
+                static const int ex[8] = { 587, 588, 589, 590, 618, 619, 620, 621 };
+                return ex[index - 50];
+            }
+            return 500 + GalleryMemberSelectNo(index);
+        }
+        if (cate == 1) return 550 + index;
+        if (cate == 2) {
+            if (index < 26) return 553 + index;
+            if (index < 34) return 579 + (index - 26);
+            return 610 + (index - 34);
+        }
+        return -1;
+    }
+    if (tab == 3) return 600 + index;
+    return -1;
+}
+
+static bool GalleryIndexLocked(int tab, int cate, int index) {
+    int id = GalleryItemId(tab, cate, index);
+    if (id < 0 || id >= GAL_LOCK_MAX) return false;
+    return g_galLocked[id] != 0;
+}
+
+static void GalleryItemKey(int tab, int cate, int index, wchar_t* out, int cap) {
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    if (index < 0) return;
+    if (tab == 0) {
+        const wchar_t* p = L"$GALLERY_MESSAGE_ICON";
+        if (cate == 0 || cate == 2) p = L"$GALLERY_MESSAGE_ILLUSTRATION";
+        else if (cate == 1) p = L"$GALLERY_MESSAGE_POSTER";
+        WFormatN(out, cap, L"%s|\u3000%03d", p, index + 1);
+    } else if (tab == 1) {
+        if (index < (int)(sizeof(kGalleryMovieKeys) / sizeof(kGalleryMovieKeys[0])))
+            lstrcpynW(out, kGalleryMovieKeys[index], cap);
+    } else if (tab == 2) {
+        if (cate == 0 && index < (int)(sizeof(kGalleryCharaKeys) / sizeof(kGalleryCharaKeys[0])))
+            lstrcpynW(out, kGalleryCharaKeys[index], cap);
+        else if (cate == 1 && index < (int)(sizeof(kGallerySystemVoiceKeys) / sizeof(kGallerySystemVoiceKeys[0])))
+            lstrcpynW(out, kGallerySystemVoiceKeys[index], cap);
+        else if (cate == 2 && index < (int)(sizeof(kGalleryBgmKeys) / sizeof(kGalleryBgmKeys[0])))
+            lstrcpynW(out, kGalleryBgmKeys[index], cap);
+    } else if (tab == 3) {
+        WFormatN(out, cap, L"$GALLERY_ARTWORK_MESSAGE|\u3000%03d", index + 1);
+    }
+}
+
+static void GalleryCacheClear() { g_galTextCount = 0; }
+
+static void GalleryCachePut(const wchar_t* key, const wchar_t* text) {
+    if (!key || !key[0] || !text || !text[0]) return;
+    for (int i = 0; i < g_galTextCount; i++) {
+        if (lstrcmpW(g_galTexts[i].key, key) == 0) {
+            GalleryCopyNormalized(g_galTexts[i].text, 512, text);
+            return;
+        }
+    }
+    if (g_galTextCount < (int)(sizeof(g_galTexts) / sizeof(g_galTexts[0]))) {
+        GalleryText& e = g_galTexts[g_galTextCount++];
+        lstrcpynW(e.key, key, 256);
+        GalleryCopyNormalized(e.text, 512, text);
+    }
+}
+
+static const wchar_t* GalleryCacheGet(const wchar_t* key) {
+    if (!key || !key[0]) return nullptr;
+    for (int i = 0; i < g_galTextCount; i++)
+        if (lstrcmpW(g_galTexts[i].key, key) == 0) return g_galTexts[i].text;
+    return nullptr;
+}
+
+static void GalleryReset() {
+    memset(g_galLocked, 0, sizeof(g_galLocked));
+    g_galTextCount = 0;
+    g_galActive = false;
+    g_galSystemModal = false;
+    g_galSoundActive = false;
+    g_galFullscreen = false;
+    g_galMovieActive = false;
+    g_galPageBusy = false;
+    g_galPageBusyUntil = 0;
+    g_galTabId = g_galCateId = g_galPageIdx = g_galPos = 0;
+    g_galNextPos = 0;
+    g_galMinPos = 0; g_galMaxPos = 19;
+    for (int i = 0; i < 4; i++) { g_galPosHist[i] = 0; g_galCateHist[i] = 0; g_galPageHist[i] = 0; }
+    g_galTab[0] = g_galCategory[0] = g_galPage[0] = g_galPages[0] = 0;
+    g_galModeMsg[0] = 0; g_galModeDirty = false;
+    g_galSoundBanner[0] = g_galSoundName[0] = g_galSoundLastBanner[0] = 0;
+    g_galSoundDirty = false;
+    g_galFocusDirty = false;
+    g_galPageAnnounce = false;
+    g_galEvtTick = 0;
+}
+
+static void GalleryShowPageCore() {
+    if (g_galTabId < 0 || g_galTabId > 3) g_galTabId = 0;
+    int cateCount = GalleryCateCount(g_galTabId);
+    if (g_galCateId < 0) g_galCateId = 0;
+    if (g_galCateId >= cateCount) g_galCateId = cateCount - 1;
+    if (g_galPageIdx < 0) g_galPageIdx = 0;
+    if (g_galPageIdx >= kGalPageNum[g_galTabId]) g_galPageIdx = kGalPageNum[g_galTabId] - 1;
+    int minp = 0, maxp = 0;
+    GalleryBounds(g_galTabId, g_galCateId, g_galPageIdx, &minp, &maxp);
+    g_galMinPos = minp; g_galMaxPos = maxp;
+    if (g_galNextPos >= 0) {
+        if (g_galNextPos > maxp - minp) g_galNextPos = maxp - minp;
+        g_galPos = g_galNextPos;
+        g_galNextPos = -1;
+    }
+    if (g_galPos < 0) g_galPos = 0;
+    if (g_galPos > maxp - minp) g_galPos = maxp - minp;
+}
+
+static void GalleryBuildFocusText(wchar_t* out, int cap) {
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    int index = g_galMinPos + g_galPos;
+    if (index < 0) index = 0;
+    if (GalleryIndexLocked(g_galTabId, g_galCateId, index)) {
+        lstrcpynW(out, Tr(MSG_GALLERY_LOCKED), cap);
+        return;
+    }
+    wchar_t key[256];
+    GalleryItemKey(g_galTabId, g_galCateId, index, key, 256);
+    const wchar_t* txt = GalleryCacheGet(key);
+    if (txt && txt[0]) {
+        lstrcpynW(out, txt, cap);
+        return;
+    }
+    if (key[0]) {
+        const wchar_t* p = key;
+        if (*p == L'$') p++;
+        lstrcpynW(out, p, cap);
+    }
+}
+
+static void GalleryCurposUpdateMirror(int newpos, int line, int minp, int maxp, int total) {
+    int old = g_galPos;
+    g_galPos = newpos;
+    if (newpos < 0) {
+        g_galNextPos = old % line;
+        if (minp == 0) g_galCateId--;
+        g_galPageIdx--;
+        GalleryShowPageCore();
+        g_galPageAnnounce = true;
+    } else if (newpos > maxp - minp) {
+        g_galNextPos = old % line;
+        if (maxp == total - 1) g_galCateId++;
+        g_galPageIdx++;
+        GalleryShowPageCore();
+        g_galPageAnnounce = true;
+    }
+    g_galFocusDirty = true;
+}
+
+static void GalleryMoveUnlocked(int dir) {
+    int tab = g_galTabId, cate = g_galCateId;
+    int total = kGalItemNum[tab][cate];
+    if (total <= 0) return;
+    int cur = g_galMinPos + g_galPos;
+    if (cur < 0) cur = 0;
+    if (cur >= total) cur = total - 1;
+    int idx = cur;
+    for (int guard = 0; guard < total; guard++) {
+        if (dir < 0) idx = (idx == 0) ? total - 1 : idx - 1;
+        else idx = (idx == total - 1) ? 0 : idx + 1;
+        if (!GalleryIndexLocked(tab, cate, idx)) break;
+    }
+    int len = GalleryPageLen(tab, cate);
+    int local = idx / len;
+    g_galPageIdx = GalleryPrevCatePages(tab, cate) + local;
+    g_galMinPos = local * len;
+    g_galMaxPos = g_galMinPos + len - 1;
+    if (g_galMaxPos >= total) g_galMaxPos = total - 1;
+    g_galPos = idx - g_galMinPos;
+    g_galNextPos = -1;
+    g_galFocusDirty = true;
+}
+
+static bool GalleryHandleKey(int vk) {
+    bool handled = false;
+    EnterCriticalSection(&g_speechCs);
+    if (g_galActive && g_curScreenId == 18) {
+        DWORD now = GetTickCount();
+        if (g_galSystemModal) {
+            handled = true;
+        } else if (now < g_galPageBusyUntil) {
+            handled = true;
+        } else if (g_galSoundActive || g_galFullscreen) {
+            if (!g_galMovieActive && (vk == 0x21 || vk == 0x22)) {
+                GalleryMoveUnlocked(vk == 0x21 ? -1 : 1);
+                g_galEvtTick = now;
+            }
+            handled = true;
+        } else if (g_galMovieActive) {
+            handled = true;
+        } else if (vk >= 0x25 && vk <= 0x28) {
+            int line = GalleryLineNum(g_galTabId, g_galCateId);
+            int total = kGalItemNum[g_galTabId][g_galCateId];
+            int minp = g_galMinPos, maxp = g_galMaxPos;
+            int newpos = g_galPos;
+            if (vk == 0x25) {
+                int local = g_galPageIdx - GalleryPrevCatePages(g_galTabId, g_galCateId);
+                if (g_galPos < line && g_galCateId == 0 && local == 0) {
+                    handled = true;
+                } else {
+                    newpos = g_galPos - line;
+                }
+            } else if (vk == 0x27) {
+                newpos = g_galPos + line;
+                if (newpos > maxp - minp && ((maxp - minp) / line) == (newpos / line))
+                    newpos = maxp - minp;
+                if (newpos > maxp - minp && g_galPageIdx >= kGalPageNum[g_galTabId] - 1) {
+                    handled = true;
+                }
+            } else if (vk == 0x26) {
+                if (g_galPos % line == 0) newpos = g_galPos + line - 1;
+                else newpos = g_galPos - 1;
+                while (minp + newpos > maxp) --newpos;
+            } else {
+                if (g_galPos % line == line - 1) newpos = g_galPos - (line - 1);
+                else newpos = g_galPos + 1;
+                if (minp + newpos > maxp) newpos = line * (newpos / line);
+            }
+            if (!handled) {
+                GalleryCurposUpdateMirror(newpos, line, minp, maxp, total);
+                g_galEvtTick = now;
+                handled = true;
+            }
+        } else if (vk == 0x21 || vk == 0x22) {
+            int oldtab = g_galTabId;
+            g_galPosHist[oldtab] = g_galPos;
+            g_galCateHist[oldtab] = g_galCateId;
+            g_galPageHist[oldtab] = g_galPageIdx;
+            int nt = (oldtab + (vk == 0x21 ? 3 : 1)) % 4;
+            g_galTabId = nt;
+            g_galPos = g_galPosHist[nt];
+            g_galCateId = g_galCateHist[nt];
+            g_galPageIdx = g_galPageHist[nt];
+            g_galNextPos = -1;
+            GalleryShowPageCore();
+            g_galPageAnnounce = true;
+            g_galFocusDirty = true;
+            g_galEvtTick = now;
+            handled = true;
+        } else if (vk == 0x24 || vk == 0x23) {
+            if (g_galTabId == 1 || g_galTabId == 3) {
+                handled = true;
+            } else if (vk == 0x24) {
+                int first = GalleryPrevCatePages(g_galTabId, g_galCateId);
+                if (g_galPageIdx == first && g_galCateId == 0) {
+                    handled = true;
+                } else {
+                    if (g_galPageIdx == first) {
+                        g_galCateId--;
+                        g_galNextPos = 0;
+                        g_galPageIdx = GalleryPrevCatePages(g_galTabId, g_galCateId);
+                    } else {
+                        g_galNextPos = 0;
+                        g_galPageIdx = first;
+                    }
+                    GalleryShowPageCore();
+                    g_galPageAnnounce = true;
+                    g_galFocusDirty = true;
+                    g_galEvtTick = now;
+                    handled = true;
+                }
+            } else {
+                if (g_galCateId < GalleryCateCount(g_galTabId) - 1) {
+                    g_galCateId++;
+                    g_galNextPos = 0;
+                    g_galPageIdx = GalleryPrevCatePages(g_galTabId, g_galCateId);
+                    GalleryShowPageCore();
+                    g_galPageAnnounce = true;
+                    g_galFocusDirty = true;
+                    g_galEvtTick = now;
+                }
+                handled = true;
+            }
+        }
+    }
+    LeaveCriticalSection(&g_speechCs);
+    return handled;
+}
+
+void ReaderOnGalleryPage(int tab, int cate, int minpos, int maxpos) {
+    if (tab < 0 || tab > 3 || cate < 0 || cate > 3) return;
+    DWORD now = GetTickCount();
+    EnterCriticalSection(&g_speechCs);
+    if (!g_galActive) {
+        GalleryReset();
+        g_galActive = true;
+    }
+    g_galTabId = tab;
+    g_galCateId = cate;
+    int len = GalleryPageLen(tab, cate);
+    int local = (len > 0) ? (minpos / len) : 0;
+    g_galPageIdx = GalleryPrevCatePages(tab, cate) + local;
+    g_galMinPos = minpos;
+    g_galMaxPos = maxpos;
+    GalleryCacheClear();
+    int cnt = maxpos - minpos + 1;
+    if (cnt < 1) cnt = 1;
+    if (g_galPos < 0) g_galPos = 0;
+    if (g_galPos >= cnt) g_galPos = cnt - 1;
+    g_galPageBusy = true;
+    g_galPageBusyUntil = now + 260;
+    g_galPageAnnounce = true;
+    g_galFocusDirty = true;
+    g_galEvtTick = now;
+    LeaveCriticalSection(&g_speechCs);
+}
+
+void ReaderSetGalleryLock(int id, int locked) {
+    if (id < 0 || id >= GAL_LOCK_MAX) return;
+    EnterCriticalSection(&g_speechCs);
+    g_galLocked[id] = locked ? 1 : 0;
+    LeaveCriticalSection(&g_speechCs);
+}
+
+void ReaderSetSystemMessageKey(const wchar_t* key, bool open) {
+    EnterCriticalSection(&g_speechCs);
+    g_sysMsgOpen = open;
+    if (open) {
+        g_sysMsgOpts[0] = 0;
+        g_sysOptSeen[0] = g_sysOptSeen[1] = g_sysOptSeen[2] = false;
+    }
+    if (key && key[0] == L'$') lstrcpynW(g_sysMsgKey, key, 1024);
+    else g_sysMsgKey[0] = 0;
+    if (open && g_galActive) g_galSystemModal = true;
+    LeaveCriticalSection(&g_speechCs);
+}
+
+void ReaderOnSystemMessageClose() {
+    DWORD now = GetTickCount();
+    EnterCriticalSection(&g_speechCs);
+    g_sysMsgOpen = false;
+    g_sysMsgKey[0] = 0;
+    if (g_galActive) {
+        g_galSystemModal = false;
+        g_galPageAnnounce = true;
+        g_galFocusDirty = true;
+        g_galEvtTick = now;
+    }
+    LeaveCriticalSection(&g_speechCs);
+}
+
+static bool GalleryFeed(const char* inst, const wchar_t* keyW, const wchar_t* clean, DWORD now) {
+    if (!inst || !clean) return false;
+    wchar_t key[160] = { 0 };
+    if (keyW) lstrcpynW(key, keyW, 160);
+    bool isTitle = (lstrcmpA(inst, "title_text") == 0);
+    bool isField = (lstrcmpA(inst, "textField") == 0);
+    bool isFieldLine = (lstrcmpA(inst, "textField_line") == 0);
+    bool isPage = (lstrcmpA(inst, "page_text") == 0 || lstrcmpA(inst, "pages_text") == 0);
+    bool isBanner = (lstrcmpA(inst, "banner_text") == 0);
+    bool isDataName = (lstrcmpA(inst, "data_name_text") == 0);
+    if (!isTitle && !isField && !isFieldLine && !isPage && !isBanner && !isDataName) return false;
+
+    if (!g_galActive) {
+        GalleryReset();
+        g_galActive = true;
+    }
+    if (isPage) {
+        wchar_t v[32];
+        GalleryCopyNormalized(v, 32, clean);
+        if (lstrcmpA(inst, "page_text") == 0) lstrcpynW(g_galPage, v, 32);
+        else lstrcpynW(g_galPages, v, 32);
+        g_galEvtTick = now;
+        return true;
+    }
+    if (isBanner) {
+        wchar_t v[256];
+        GalleryCopyNormalized(v, 256, clean);
+        if (!g_galSoundActive) g_galSoundLastBanner[0] = 0;
+        g_galSoundActive = true;
+        g_galFullscreen = false;
+        lstrcpynW(g_galSoundBanner, v, 256);
+        g_galSoundDirty = true;
+        g_galEvtTick = now;
+        return true;
+    }
+    if (isDataName) {
+        if (!g_galSoundActive) g_galSoundLastBanner[0] = 0;
+        g_galSoundActive = true;
+        g_galFullscreen = false;
+        GalleryCopyNormalized(g_galSoundName, 128, clean);
+        g_galSoundDirty = true;
+        g_galEvtTick = now;
+        return true;
+    }
+    if (isTitle) {
+        if (keyW && keyW[0]) GalleryCachePut(keyW, clean);
+        g_galEvtTick = now;
+        return true;
+    }
+    if (GalleryTabKey(key)) {
+        if (isFieldLine) {
+            GalleryCopyNormalized(g_galTab, 128, clean);
+            g_galPageAnnounce = true;
+            g_galSoundActive = false;
+            g_galFullscreen = false;
+            g_galMovieActive = false;
+            g_galEvtTick = now;
+        }
+        return true;
+    }
+    if (GalleryCategoryKey(key) && isField) {
+        GalleryCopyNormalized(g_galCategory, 128, clean);
+        g_galPageAnnounce = true;
+        g_galEvtTick = now;
+        return true;
+    }
+    if (KeyStarts(key, L"$GUIDE_S_")) {
+        if (KeyStarts(key, L"$GUIDE_S_UDLR_BTN_SELECT")) {
+            bool wasModal = g_galSoundActive || g_galFullscreen || g_galMovieActive;
+            g_galSoundActive = false;
+            g_galFullscreen = false;
+            g_galMovieActive = false;
+            if (wasModal) {
+                g_galFocusDirty = true;
+                g_galEvtTick = now;
+            }
+        } else if (KeyStarts(key, L"$GUIDE_S_LR_BTN_SELECT")) {
+            if (!g_galSoundActive) g_galSoundLastBanner[0] = 0;
+            g_galSoundActive = true;
+            g_galFullscreen = false;
+        } else if (KeyStarts(key, L"$GUIDE_S_CANCEL_BACK|")) {
+            g_galFullscreen = true;
+            g_galSoundActive = false;
+            wchar_t m[512];
+            m[0] = 0;
+            WCatN(m, 512, Tr(MSG_GALLERY_FULLSCREEN));
+            if (clean[0]) { WCatN(m, 512, L". "); WCatN(m, 512, clean); }
+            lstrcpynW(g_galModeMsg, m, 512);
+            g_galModeDirty = true;
+        } else if (KeyIs(key, L"$GUIDE_S_CANCEL_BACK")) {
+            g_galMovieActive = true;
+            g_galSoundActive = false;
+            g_galFullscreen = false;
+            wchar_t m[512];
+            m[0] = 0;
+            WCatN(m, 512, Tr(MSG_GALLERY_MOVIE));
+            if (clean[0]) { WCatN(m, 512, L". "); WCatN(m, 512, clean); }
+            lstrcpynW(g_galModeMsg, m, 512);
+            g_galModeDirty = true;
+        }
+        g_galEvtTick = now;
+        return true;
+    }
+    g_galEvtTick = now;
+    return true;
 }
 
 // Versus controller select (03_MemberSelect_sp.gfx, ControllerSelect part)
@@ -884,6 +1484,37 @@ void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* rawResult)
     CleanText(rawResult, clean, 1024);
     if (!clean[0]) return;
     DWORD now = GetTickCount();
+    bool sysMsgMatch = false;
+    if (lstrcmpA(inst, "title_text") == 0 && keyW && keyW[0]) {
+        EnterCriticalSection(&g_speechCs);
+        if (g_sysMsgKey[0] && lstrcmpW(keyW, g_sysMsgKey) == 0) {
+            lstrcpynW(g_sysMsgText, clean, 1600);
+            g_sysMsgTextPending = true;
+            g_sysMsgTextTick = now;
+            g_sysMsgKey[0] = 0;
+            sysMsgMatch = true;
+        }
+        LeaveCriticalSection(&g_speechCs);
+    }
+    if (sysMsgMatch) return;
+    {
+        bool sysOpt = false;
+        EnterCriticalSection(&g_speechCs);
+        if (g_sysMsgOpen && lstrcmpA(inst, "textField") == 0) {
+            int oi = -1;
+            if (KeyIs(keyW, L"$COMMON_YES")) oi = 0;
+            else if (KeyIs(keyW, L"$COMMON_NO")) oi = 1;
+            else if (KeyIs(keyW, L"$COMMON_OK")) oi = 2;
+            if (oi >= 0 && !g_sysOptSeen[oi] && clean[0]) {
+                g_sysOptSeen[oi] = true;
+                if (g_sysMsgOpts[0]) WCatN(g_sysMsgOpts, 256, L", ");
+                WCatN(g_sysMsgOpts, 256, clean);
+            }
+            if (oi >= 0) sysOpt = true;
+        }
+        LeaveCriticalSection(&g_speechCs);
+        if (sysOpt) return;
+    }
     if (g_curScreenId == 16) {
         // Credits fields are literal text from the movie; never treat them as a
         // dialogue speaker or menu description.
@@ -910,6 +1541,12 @@ void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* rawResult)
     bool isFieldTitle = (lstrcmpA(inst, "textFieldTitle") == 0);
     bool isLabel = (isTitleMain || isTitleText) && !isPercentValue;
 
+    if (g_curScreenId == 18) {
+        EnterCriticalSection(&g_speechCs);
+        bool handled = GalleryFeed(inst, keyW, clean, now);
+        LeaveCriticalSection(&g_speechCs);
+        if (handled) return;
+    }
     EnterCriticalSection(&g_speechCs);
 
     // --- Story telop / subtitles ---
@@ -1633,6 +2270,9 @@ void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* rawResult)
 
 void OnPhysicalKeyDown(int vk) {
     if (vk <= 0) return;
+    if (g_curScreenId == 18 && g_galActive) {
+        if (GalleryHandleKey(vk)) return;
+    }
     if (g_cmdOpen) { CmdOnPhysicalKey(vk); return; }
     if (g_ctrlSelActive && (vk == 0x25 || vk == 0x27)) {
         EnterCriticalSection(&g_speechCs);
@@ -1754,6 +2394,8 @@ void OnScreenChanged(int screenId, DWORD now) {
     MyRankReset();
     ServiceReset();
     CreditsReset();
+    GalleryReset();
+    if (screenId == 18) g_galActive = true;
     // Dialogs belong to the screen that opened them.
     g_dialogActive = false; g_dialogCollect = false; g_dialogOpenPending = false;
     g_dialogOptCount = 0; g_dialogNavCount = 0;
@@ -1790,6 +2432,15 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                 g_telopPendingValid = false;
                 doSpeak = out[0] != 0;
             }
+            if (!doSpeak && g_sysMsgTextPending && (now - g_sysMsgTextTick) >= 20) {
+                lstrcpynW(out, g_sysMsgText, 1900);
+                if (g_sysMsgOpts[0]) {
+                    WCatN(out, 1900, Tr(MSG_DIALOG_OPTIONS));
+                    WCatN(out, 1900, g_sysMsgOpts);
+                }
+                g_sysMsgTextPending = false;
+                doSpeak = out[0] != 0;
+            }
             // Credits roll: emit reconstructed lines in visual order, without
             // interrupting the previous line (nonInterrupt=true queues them).
             if (!doSpeak && g_creditActive && !g_creditCancelled &&
@@ -1808,6 +2459,50 @@ bool ReaderFlush(wchar_t* out, int outCap, bool* nonInterrupt, DWORD now) {
                         g_lastSpokenTick = 0; // credits lines may legitimately repeat
                         g_creditNextTick = now + 80;
                     }
+                }
+            }
+            // Gallery: announce after a quiet period; page_load waits for the
+            // 0.2s page_change_flg window and for the title translations.
+            if (!doSpeak && g_curScreenId == 18 && g_galActive && !g_galSystemModal &&
+                (!g_galPageBusy || now >= g_galPageBusyUntil) &&
+                (now - g_galEvtTick) >= 120) {
+                if (g_galModeDirty && g_galModeMsg[0]) {
+                    lstrcpynW(out, g_galModeMsg, 1900);
+                    g_galModeDirty = false;
+                    doSpeak = out[0] != 0;
+                } else if (g_galSoundDirty && (g_galSoundActive || g_galSoundName[0])) {
+                    out[0] = 0;
+                    bool bannerChanged = g_galSoundBanner[0] &&
+                        lstrcmpW(g_galSoundBanner, g_galSoundLastBanner) != 0;
+                    if (bannerChanged && g_galSoundBanner[0]) {
+                        WCatN(out, outCap, g_galSoundBanner);
+                        if (g_galSoundName[0]) WCatN(out, outCap, L". ");
+                        lstrcpynW(g_galSoundLastBanner, g_galSoundBanner, 256);
+                    }
+                    if (g_galSoundName[0]) WCatN(out, outCap, g_galSoundName);
+                    g_galSoundDirty = false;
+                    doSpeak = out[0] != 0;
+                } else if (g_galFocusDirty || g_galPageAnnounce) {
+                    out[0] = 0;
+                    if (g_galPageAnnounce) {
+                        if (g_galTab[0]) { WCatN(out, outCap, g_galTab); WCatN(out, outCap, L". "); }
+                        if (g_galCategory[0] && lstrcmpW(g_galCategory, g_galTab) != 0) {
+                            WCatN(out, outCap, g_galCategory); WCatN(out, outCap, L". ");
+                        }
+                        if (g_galPage[0] && g_galPages[0]) {
+                            wchar_t pg[128];
+                            WFormat(pg, Tr(MSG_GALLERY_PAGE), g_galPage, g_galPages);
+                            WCatN(out, outCap, pg);
+                            WCatN(out, outCap, L". ");
+                        }
+                    }
+                    wchar_t focus[512];
+                    GalleryBuildFocusText(focus, 512);
+                    if (focus[0]) WCatN(out, outCap, focus);
+                    g_galFocusDirty = false;
+                    g_galPageAnnounce = false;
+                    doSpeak = out[0] != 0;
+                    if (doSpeak) g_lastSpokenTick = 0; // always announce every focus move
                 }
             }
             // Tutorial / story messages (message_text, optionally prefixed with name_text)
@@ -2534,5 +3229,10 @@ void ReaderCancelSpeech() {
     EnterCriticalSection(&g_speechCs);
     g_creditCancelled = true;
     g_creditPendingJob[0] = 0;
+    g_galFocusDirty = false;
+    g_galPageAnnounce = false;
+    g_galSoundDirty = false;
+    g_galModeDirty = false;
+    g_sysMsgTextPending = false;
     LeaveCriticalSection(&g_speechCs);
 }

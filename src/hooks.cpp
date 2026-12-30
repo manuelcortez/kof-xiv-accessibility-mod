@@ -162,7 +162,10 @@ static void HookTranslate(void* self, void* info) {
     bool creditsField = (g_curScreenId == 16) &&
         (lstrcmpA(n8, "category_text") == 0 || lstrcmpA(n8, "job_text") == 0 ||
          lstrcmpA(n8, "name_text") == 0);
-    if (creditsField && (!haveRes || !wr[0]) && wk[0]) {
+    // Gallery page numbers are plain digits (Translate returns them unchanged).
+    bool galleryField = (g_curScreenId == 18) &&
+        (lstrcmpA(n8, "page_text") == 0 || lstrcmpA(n8, "pages_text") == 0);
+    if ((creditsField || galleryField) && (!haveRes || !wr[0]) && wk[0]) {
         lstrcpynW(wr, wk, 1024);
         haveRes = true;
     }
@@ -174,7 +177,7 @@ static void HookTranslate(void* self, void* info) {
         // (works both for "$KEY" static fields and plain dynamic keys like NAME_KYO)
         bool real = (flags & 1) && wk[0] && r8[0] && lstrcmpW(wk, wr) != 0;
         if (real) Log("TR inst=\"%s\" key=\"%s\" -> \"%s\"", n8, k8, r8);
-        if (real || creditsField) FeedReader(n8, wk, wr);
+        if (real || creditsField || galleryField) FeedReader(n8, wk, wr);
     }
 }
 
@@ -289,6 +292,7 @@ static char g_lastExiName[160] = { 0 };
 static int g_lastGameParamId = -1;
 static int g_lastGameParamArg1 = -1;
 static int g_lastGameParamArg2 = -1;
+static int g_lastGalleryId = -1;
 static DWORD g_smLastVisQuery = 0;
 static bool QueryScreenMenuOpen(void* wrapper);
 
@@ -339,6 +343,21 @@ static void HookExi(void* self, void* movie, const char* name, const void* args,
         g_lastGameParamId = -1;
         g_lastGameParamArg1 = -1;
         g_lastGameParamArg2 = -1;
+    }
+    if ((lstrcmpA(n, "GetGalleryLock") == 0 || lstrcmpA(n, "GetGalleryNew") == 0) && args && nargs >= 1) {
+        int id = -1;
+        if (ReadGfxIntArg(args, 0, &id)) g_lastGalleryId = id;
+    } else {
+        g_lastGalleryId = -1;
+    }
+    if (lstrcmpA(n, "ClearGalleryNew") == 0 && args && nargs >= 4) {
+        int v[4] = { 0, 0, 0, 0 };
+        bool ok = true;
+        for (int i = 0; i < 4; i++) if (!ReadGfxIntArg(args, i, &v[i])) ok = false;
+        if (ok) ReaderOnGalleryPage(v[0], v[1], v[2], v[3]);
+    }
+    if (lstrcmpA(n, "CallbackSystemMessage") == 0) {
+        ReaderOnSystemMessageClose();
     }
     {
         static char lastExiLog[128] = { 0 };
@@ -428,6 +447,13 @@ static void HookSetRet(void* self, const void* val) {
                 ReaderSetBattleCaharaResult(v);
             }
         }
+        if (lstrcmpA(g_lastExiName, "GetGalleryLock") == 0 && g_lastGalleryId >= 0) {
+            uint32_t t = 0; uint8_t b = 0;
+            if (SafeMem((const uint8_t*)val + 0x18, &t, 4) && (t & 0x1F) == 2 &&
+                SafeMem((const uint8_t*)val + 0x20, &b, 1)) {
+                ReaderSetGalleryLock(g_lastGalleryId, b & 1);
+            }
+        }
     }
     if (g_setRetOrig) g_setRetOrig(self, val);
 }
@@ -502,11 +528,15 @@ static void HookInvoke(void* self, const char* name, void* result, const void* a
         if (args && a5 > 0) {
             wchar_t raw[1024];
             bool isTelop = (lstrcmpA(n, "_root.SetTelop") == 0 || lstrcmpA(n, "_root.UpdateTelopText") == 0);
-            if (isTelop || lstrcmpA(n, "_root.SetSystemMessage") == 0) {
+            bool isSysMsg = (lstrcmpA(n, "_root.SetSystemMessage") == 0);
+            if (isTelop || isSysMsg) {
                 wchar_t clean[1024];
                 if (ReadGfxStrArg(args, 0, raw, 1024)) {
-                    if (isTelop && LooksLikeTranslationKey(raw)) {
-                        // Translation key (with or without leading '$'): wait for telop_text TR.
+                    bool rawKey = (raw[0] == L'$') || LooksLikeTranslationKey(raw);
+                    if (isSysMsg) ReaderSetSystemMessageKey(raw, true);
+                    bool waitKey = (isTelop && LooksLikeTranslationKey(raw)) || (isSysMsg && rawKey);
+                    if (waitKey) {
+                        // Translation key: the translated title_text arrives via TR.
                     } else {
                         CleanText(raw, clean, 1024);
                         if (clean[0]) Speak(clean, true, true);

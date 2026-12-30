@@ -116,6 +116,10 @@ static const wchar_t* const kMsgEs[MSG_COUNT] = {
     L"%d. Rango %s. Equipo: %s, %s, %s. Puntuaci\u00f3n: %d.",
     L"Sin registros.",
     L"Men\u00fa de servicio",
+    L"Bloqueado",
+    L"P\u00e1gina %s de %s",
+    L"Imagen a pantalla completa",
+    L"Reproduciendo pel\u00edcula",
 };
 static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L"KOF 14 accessibility mod loaded. Screen reader test.",
@@ -168,6 +172,10 @@ static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L"%d. Rank %s. Team: %s, %s, %s. Score: %d.",
     L"No records.",
     L"Service menu",
+    L"Locked",
+    L"Page %s of %s",
+    L"Full-screen image",
+    L"Playing movie",
 };
 
 static const wchar_t* Tr(MsgId id) {

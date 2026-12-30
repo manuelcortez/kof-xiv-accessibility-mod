@@ -23,3 +23,7 @@ void ReaderSetBattleCaharaArg(int v);
 void ReaderSetBattleCaharaResult(int v);
 void ReaderSetOrderTeamId(int team, int slot, int id);
 void ReaderCancelSpeech();
+void ReaderOnGalleryPage(int tab, int cate, int minpos, int maxpos);
+void ReaderSetGalleryLock(int id, int locked);
+void ReaderSetSystemMessageKey(const wchar_t* key, bool open);
+void ReaderOnSystemMessageClose();
