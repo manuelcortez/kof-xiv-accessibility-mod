@@ -397,6 +397,7 @@ enum MsgId {
     MSG_ORDER_FIRST,
     MSG_ORDER_SECOND,
     MSG_ORDER_THIRD,
+    MSG_COLOR_LABEL,
     MSG_COUNT
 };
 static const wchar_t* const kMsgEs[MSG_COUNT] = {
@@ -439,6 +440,7 @@ static const wchar_t* const kMsgEs[MSG_COUNT] = {
     L"Primer miembro: ",
     L"Segundo miembro: ",
     L"Tercer miembro: ",
+    L"Color ",
 };
 static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L"KOF 14 accessibility mod loaded. Screen reader test.",
@@ -480,6 +482,7 @@ static const wchar_t* const kMsgEn[MSG_COUNT] = {
     L"First member: ",
     L"Second member: ",
     L"Third member: ",
+    L"Color ",
 };
 
 static const wchar_t* Tr(MsgId id) {
@@ -642,6 +645,31 @@ static void BuildOrderSpeech(wchar_t* out, int cap) {
             lstrcatW(out, g_orderNames[i]);
         }
     }
+}
+
+// Character customization (03_MemberSelect_sp.gfx): color + clothing selectors
+static bool    g_customActive = false;
+static wchar_t g_colorTitle[128] = { 0 };
+static wchar_t g_clothesTitle[128] = { 0 };
+static wchar_t g_colorValue[64] = { 0 };
+static wchar_t g_clothesValue[128] = { 0 };
+static wchar_t g_colorLast[64] = { 0 };
+static wchar_t g_clothesLast[128] = { 0 };
+static DWORD   g_customTick = 0;
+static bool    g_customPending = false;
+static bool    g_customAnnounced = false;
+
+static void CustomReset() {
+    g_customActive = false;
+    g_colorTitle[0] = 0;
+    g_clothesTitle[0] = 0;
+    g_colorValue[0] = 0;
+    g_clothesValue[0] = 0;
+    g_colorLast[0] = 0;
+    g_clothesLast[0] = 0;
+    g_customTick = 0;
+    g_customPending = false;
+    g_customAnnounced = false;
 }
 
 // ScreenMenu (pause / tutorial / training screen menu) tracking
@@ -1415,6 +1443,61 @@ static void FeedReader(const char* inst, const wchar_t* keyW, const wchar_t* raw
         g_telopPendingValid = true;
         LeaveCriticalSection(&g_speechCs);
         return;
+    }
+
+    // --- Customization: color + clothing selection ---
+    // On the custom screen both selectors are rendered together:
+    // title_text $MEMBER_CUSTOM_COLORSELECT + inst="text" "<font...>$COMMON_N</font>"
+    // title_text $MEMBER_CUSTOM_CLOTHESSELECT + inst="text" $MEMBERSELECT_CLOTHES_*
+    if (isTitleText && KeyIs(keyCopy, L"$MEMBER_CUSTOM_COLORSELECT")) {
+        g_customActive = true;
+        lstrcpynW(g_colorTitle, clean, 128);
+        g_colorValue[0] = 0;
+        g_clothesTitle[0] = 0;
+        g_clothesValue[0] = 0;
+        g_colorLast[0] = 0;
+        g_clothesLast[0] = 0;
+        g_customPending = true;
+        g_customAnnounced = false;
+        g_customTick = now;
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (isTitleText && KeyIs(keyCopy, L"$MEMBER_CUSTOM_CLOTHESSELECT")) {
+        g_customActive = true;
+        lstrcpynW(g_clothesTitle, clean, 128);
+        g_customPending = true;
+        g_customTick = now;
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (isTitleText && KeyIs(keyCopy, L"$MEMBER_CUSTOM")) {
+        g_customActive = true;
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (g_customActive && isDescText && KeyContains(keyCopy, L"$COMMON_")) {
+        if (lstrcmpW(g_colorValue, clean) != 0 || !g_customAnnounced) {
+            lstrcpynW(g_colorValue, clean, 64);
+            g_customPending = true;
+            g_customTick = now;
+        }
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (g_customActive && isDescText && KeyContains(keyCopy, L"CLOTHES")) {
+        if (lstrcmpW(g_clothesValue, clean) != 0 || !g_customAnnounced) {
+            lstrcpynW(g_clothesValue, clean, 128);
+            g_customPending = true;
+            g_customTick = now;
+        }
+        LeaveCriticalSection(&g_speechCs);
+        return;
+    }
+    if (g_customActive && isLabel) {
+        // Another title/label means we left the custom screen.
+        g_customActive = false;
+        g_customPending = false;
     }
 
     // --- Order select screen (04_OrderSelect.gfx) ---
@@ -2713,6 +2796,7 @@ static void OnScreenChanged(int screenId, DWORD now) {
     ResetGenericReaderState();
     SmClose();
     OrderReset();
+    CustomReset();
     // Dialogs belong to the screen that opened them.
     g_dialogActive = false; g_dialogCollect = false; g_dialogOpenPending = false;
     g_dialogOptCount = 0; g_dialogNavCount = 0;
@@ -2960,6 +3044,53 @@ static DWORD WINAPI InitThread(LPVOID) {
                 lstrcpynW(out, g_speakerName, 1900);
                 g_speakerName[0] = 0;
                 doSpeak = true;
+            }
+            // Character customization: color + clothing selectors
+            if (!doSpeak && g_customActive && g_customPending &&
+                (now - g_customTick) >= (DWORD)g_cfg.debounceMs) {
+                wchar_t sOut[1024];
+                sOut[0] = 0;
+                bool colorChanged = g_colorValue[0] && lstrcmpW(g_colorValue, g_colorLast) != 0;
+                bool clothesChanged = g_clothesValue[0] && lstrcmpW(g_clothesValue, g_clothesLast) != 0;
+                if (!g_customAnnounced) {
+                    if (g_colorTitle[0] || g_colorValue[0]) {
+                        if (g_colorTitle[0]) lstrcatW(sOut, g_colorTitle);
+                        if (g_colorValue[0]) {
+                            if (sOut[0]) lstrcatW(sOut, L". ");
+                            lstrcatW(sOut, Tr(MSG_COLOR_LABEL));
+                            lstrcatW(sOut, g_colorValue);
+                        }
+                    }
+                    if (g_clothesTitle[0] || g_clothesValue[0]) {
+                        if (sOut[0]) lstrcatW(sOut, L". ");
+                        if (g_clothesTitle[0]) lstrcatW(sOut, g_clothesTitle);
+                        if (g_clothesValue[0]) {
+                            if (g_clothesTitle[0]) lstrcatW(sOut, L". ");
+                            lstrcatW(sOut, g_clothesValue);
+                        }
+                    }
+                } else {
+                    if (colorChanged) {
+                        lstrcatW(sOut, Tr(MSG_COLOR_LABEL));
+                        lstrcatW(sOut, g_colorValue);
+                    }
+                    if (clothesChanged) {
+                        if (sOut[0]) lstrcatW(sOut, L". ");
+                        if (g_clothesTitle[0]) {
+                            lstrcatW(sOut, g_clothesTitle);
+                            lstrcatW(sOut, L". ");
+                        }
+                        lstrcatW(sOut, g_clothesValue);
+                    }
+                }
+                if (sOut[0]) {
+                    lstrcpynW(out, sOut, 1900);
+                    doSpeak = true;
+                    lstrcpynW(g_colorLast, g_colorValue, 64);
+                    lstrcpynW(g_clothesLast, g_clothesValue, 128);
+                    g_customAnnounced = true;
+                }
+                g_customPending = false;
             }
             // Order select: title + message + both team rosters in one utterance
             if (!doSpeak && g_orderPending && !g_orderAnnounced && g_orderNameCount > 0 &&
